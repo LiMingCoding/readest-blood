@@ -290,6 +290,12 @@ pub fn init_db(path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock 
     let done: Result<u8, bsqlite.Error> = try {
         let _ = db.exec("PRAGMA foreign_keys = ON")?
         let _ = db.exec("CREATE TABLE IF NOT EXISTS _readest_migrations (name TEXT PRIMARY KEY, applied_at TEXT)")?
+        // A database created by the Rust server records its schema in _sqlx_migrations.
+        // Adopt those versions so we never re-run CREATE TABLE against existing tables.
+        let sqlx = db.query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = '_sqlx_migrations'")?
+        if sqlx.rows.len() > 0u64 {
+            let _ = db.exec("INSERT OR IGNORE INTO _readest_migrations (name, applied_at) SELECT CASE version WHEN 1 THEN '0001_core' WHEN 2 THEN '0002_rest' WHEN 3 THEN '0003_send_to_readest' WHEN 4 THEN '0004_book_shares' END, datetime('now') || 'Z' FROM _sqlx_migrations WHERE success = 1 AND version BETWEEN 1 AND 4")?
+        }
         for m in all_migrations() {
             if !migration_applied(mut db, m.name)? {
                 let _ = db.exec(m.sql)?

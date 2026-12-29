@@ -69,3 +69,50 @@ test "database opens with WAL journal mode and foreign keys" {
         assert val_to_json(fk.rows[0].vals[0]) is .Number { value } && value.text == "1"
     }
 }
+test "adopts sqlx migrations from existing rust database" {
+    provide { std.sys.Host } {
+        let path = "/tmp/readest-blood-sqlx-adopt.db"
+        cfg_clean(path)
+        let setup = bsqlite.Database.open_rw(path)?
+        let done: Result<u8, bsqlite.Error> = try {
+            let _ = setup.exec("CREATE TABLE _sqlx_migrations (version BIGINT PRIMARY KEY, description TEXT NOT NULL, success BOOLEAN NOT NULL)")?
+            let _ = setup.exec("INSERT INTO _sqlx_migrations (version, description, success) VALUES (1, 'core', 1), (2, 'rest', 1), (3, 'send to readest', 1), (4, 'book shares', 1)")?
+            let _ = setup.exec("CREATE TABLE users (id TEXT PRIMARY KEY, email TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL, email_confirmed_at TEXT, confirmed_at TEXT, last_sign_in_at TEXT, app_metadata TEXT NOT NULL, user_metadata TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)")?
+            .Ok(0u8)
+        } catch {
+            err => .Err(err)
+        }
+        match done {
+            .Ok(_) => (),
+            .Err(err) => {
+                bsqlite.Database.close(move setup)
+                fail err
+            },
+        }
+        bsqlite.Database.close(move setup)
+        let db = init_db(path)?
+        let names: Vec<str> = []
+        let read: Result<u8, bsqlite.Error> = try {
+            let rs = db.query("SELECT name FROM _readest_migrations ORDER BY name")?
+            for row in rs.rows {
+                if row.vals[0] is .Text(b) {
+                    names.push(std.bytes.to_str(b.view_of()) ?? "")
+                }
+            }
+            .Ok(0u8)
+        } catch {
+            err => .Err(err)
+        }
+        match read {
+            .Ok(_) => (),
+            .Err(err) => {
+                bsqlite.Database.close(move db)
+                fail err
+            },
+        }
+        bsqlite.Database.close(move db)
+        assert names.len() == 4u64
+        assert names[0] == "0001_core"
+        assert names[3] == "0004_book_shares"
+    }
+}
