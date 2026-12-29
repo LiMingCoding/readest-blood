@@ -1,12 +1,35 @@
 namespace readest_backend
 
-pub fn dispatch(mut req: http.Request, cfg: Config) -> http.Response
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ApiError } {
-    let db = try {
-        init_db(cfg.db_path)?
-    } catch {
-        _ => fail ApiError.pgrst(500u16, "XX000", "Internal Server Error")
+priv fn open_db_with_retry(path: str) -> bsqlite.Database
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ApiError }
+{
+    let attempts = 0u8
+    loop {
+        attempts = attempts + 1u8
+        let opened: Result<bsqlite.Database, bsqlite.Error> = try {
+            .Ok(init_db(path)?)
+        } catch {
+            err => .Err(err)
+        }
+        match opened {
+            .Ok(handle) => break handle,
+            .Err(err) => {
+                // bsqlite's WAL lease check can return Busy outside busy_timeout;
+                // retry briefly like Rust's pool does under transient contention.
+                if err is .Busy && attempts < 8u8 {
+                    std.time.sleep(std.time.millis(10i64))
+                    continue
+                }
+                std.sys.Stdio.eprintln("readest-blood: init_db failed: ${std.text.show(err)}")
+                fail ApiError.pgrst(500u16, "XX000", "Internal Server Error")
+            },
+        }
     }
+}
+
+pub fn dispatch(mut req: http.Request, cfg: Config) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { ApiError } {
+    let db = open_db_with_retry(cfg.db_path)?
     defer bsqlite.Database.close(move db)
     match req.route_id() {
         0u32 => handle_health(),
@@ -28,7 +51,7 @@ pub fn dispatch(mut req: http.Request, cfg: Config) -> http.Response
     }
 }
 
-layer ReadestApi(cfg: Config): http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+layer ReadestApi(cfg: Config): http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/auth/v1/health", 0u32)?
         b.add(.Post, "/auth/v1/local", 1u32)?

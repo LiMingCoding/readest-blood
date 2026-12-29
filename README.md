@@ -50,10 +50,15 @@ READEST_STORAGE_PATH=./data/storage \
 |---|---|---|
 | `JWT_SECRET` | 必填 | 不能为空，也不能是 `readest-dev-secret-change-me` |
 | `READEST_PORT` | `54321` | 监听端口 |
-| `READEST_BIND` | `0.0.0.0` | 监听地址 |
+| `READEST_BIND` | `0.0.0.0` | 监听 IPv4 地址（Blood HTTP 服务仅支持 IPv4） |
 | `READEST_DB_PATH` | `./data/readest.db` | SQLite 路径 |
 | `READEST_STORAGE_PATH` | `./data/storage` | 对象存储根目录 |
 | `SINGLE_USER` | `false` | 为 `true` 时启用 `/auth/v1/local` |
-| `ALLOWED_ORIGINS` | 空 | 逗号分隔的 CORS 允许来源 |
+| `ALLOWED_ORIGINS` | 空 | 逗号分隔的 CORS 允许来源；留空或全无效时与 Rust 版一致退回 permissive `*` |
 | `ACCESS_TOKEN_TTL` | `3600` | access token 有效期（秒） |
 | `REFRESH_TOKEN_TTL` | `2592000` | refresh token 有效期（秒） |
+## 运行时行为
+
+- SQLite 以 WAL 模式打开，设置 `foreign_keys = ON` 与 5 秒 `busy_timeout`；对 bsqlite WAL lease 偶发的 `Error.Busy` 在开库处做短重试。
+- 启动时清理 24 小时前遗留的 `.part` 分片上传文件。
+- 监听 `SIGINT` / `SIGTERM`，收到信号后优雅排空连接再退出。

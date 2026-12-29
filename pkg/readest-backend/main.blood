@@ -1,6 +1,19 @@
 namespace readest_backend
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio } {
+    // Open the signal watcher before worker threads start so Linux signalfd
+    // receives SIGINT/SIGTERM instead of an unmasked worker's default action.
+    let signals = try {
+        provide { std.sys.Signals.Live } {
+            std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+        }
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("readest-blood: signal setup failed")
+            return 1u8
+        },
+    }
+    defer { std.sys.Signals.close(move signals) ?? () }
     let cfg = try {
         Config.from_env()?
     } catch {
@@ -10,16 +23,31 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Rand
         },
     }
     let _ = try { std.sys.Fs.make_dir_all(cfg.storage_path)? } catch { _ => () }
+    let _ = try { cleanup_stale_parts(cfg.storage_path, 86400u64)? } catch { _ => 0u64 }
+    let bind = parse_bind_bits(cfg.bind_addr) ?? http.ANY_ADDR
     provide { std.sys.Host, ReadestApi(cfg) } {
-        let opts = http.ServeOptions { addr: http.ANY_ADDR }
-        try {
-            http.serve_with(cfg.port, opts, |_ms: u64| -> http.TickAction { .Continue })?
+        let listener = try {
+            http.listen_on(bind, cfg.port)?
         } catch {
             err => {
-                std.sys.Stdio.eprintln("readest-blood: server failed")
+                std.sys.Stdio.eprintln("readest-blood: bind failed")
                 return 1u8
             },
         }
+        defer { std.sys.Net.close(move listener) ?? () }
+        let opts = http.ServeOptions { addr: bind }
+        let served: Option<u8> = try {
+            http.serve_on_signals(listener, signals, opts, |_ms: u64| -> http.TickAction { .Continue })?
+            .None
+        } catch {
+            _ => .Some(1u8)
+        }
+        match served {
+            .None => 0u8,
+            .Some(_) => {
+                std.sys.Stdio.eprintln("readest-blood: server failed")
+                1u8
+            },
+        }
     }
-    0u8
 }

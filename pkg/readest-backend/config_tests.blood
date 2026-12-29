@@ -1,0 +1,71 @@
+namespace readest_backend
+
+priv fn cfg_with_origins(origins: str) -> Config {
+    Config {
+        bind_addr: "0.0.0.0",
+        port: 54321u16,
+        db_path: "/tmp/readest-blood-config.db",
+        storage_path: "/tmp/readest-blood-config-storage",
+        jwt_secret: "test-secret-for-blood-backend-32bytes",
+        access_token_ttl_secs: 3600,
+        refresh_token_ttl_secs: 2592000,
+        single_user: false,
+        allowed_origins: origins.clone(),
+    }
+}
+
+priv fn cfg_clean(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove(path)? } catch { _ => () }
+    let _ = try { std.sys.Fs.remove("${path}-wal")? } catch { _ => () }
+    let _ = try { std.sys.Fs.remove("${path}-shm")? } catch { _ => () }
+}
+
+test "cors defaults to permissive when allowlist unset" {
+    let cfg = cfg_with_origins("")
+    let cors = Config.cors_config(cfg)
+    assert cors.allow_origins.len() == 1u64
+    assert cors.allow_origins[0] == "*"
+    let path = "/tmp/readest-blood-cors-default.db"
+    provide { std.sys.Host, ReadestApi(cfg) } {
+        cfg_clean(path)
+        let pre = http.call(.Options, "/auth/v1/health", "Origin: https://example.com")
+        assert pre.status == 204u16
+        assert pre.headers.contains("Access-Control-Allow-Origin: *")
+        let get = http.call(.Get, "/auth/v1/health", "Origin: https://example.com")
+        assert get.status == 200u16
+        assert get.headers.contains("Access-Control-Allow-Origin: *")
+    }
+}
+
+test "cors allowlist falls back to permissive when all entries invalid" {
+    let cors = Config.cors_config(cfg_with_origins(" , , "))
+    assert cors.allow_origins.len() == 1u64
+    assert cors.allow_origins[0] == "*"
+    let listed = Config.cors_config(cfg_with_origins("https://a.example, https://b.example"))
+    assert listed.allow_origins.len() == 2u64
+    assert listed.allow_origins[0] == "https://a.example"
+    assert listed.allow_origins[1] == "https://b.example"
+}
+
+test "bind address parses IPv4 and rejects invalid or IPv6" {
+    assert parse_bind_bits("0.0.0.0") == .Some(http.ANY_ADDR)
+    assert parse_bind_bits("127.0.0.1") == .Some(http.LOOPBACK)
+    assert parse_bind_bits("::1") is .None
+    assert parse_bind_bits("not-an-ip") is .None
+    assert parse_bind_bits("999.1.1.1") is .None
+}
+
+test "database opens with WAL journal mode and foreign keys" {
+    let path = "/tmp/readest-blood-wal.db"
+    provide { std.sys.Host } {
+        cfg_clean(path)
+        let db = init_db(path)?
+        defer bsqlite.Database.close(move db)
+        let rs = db.query("PRAGMA journal_mode")?
+        assert rs.rows.len() == 1u64
+        assert val_to_json(rs.rows[0].vals[0]) is .Str { value: "wal" }
+        let fk = db.query("PRAGMA foreign_keys")?
+        assert fk.rows.len() == 1u64
+        assert val_to_json(fk.rows[0].vals[0]) is .Number { value } && value.text == "1"
+    }
+}

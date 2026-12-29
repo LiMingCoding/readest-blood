@@ -17,6 +17,7 @@ pub enum ConfigError {
     WeakSecret
     BadPort
     BadTtl
+    BadBind
 }
 
 priv fn env_or(key: str, fallback: str) -> str needs { std.sys.Env } {
@@ -57,8 +58,12 @@ pub fn Config.from_env() -> Config needs { std.sys.Env } fails { ConfigError } {
         std.Overflow {} => fail ConfigError.BadTtl,
     }
     let single = env_or("SINGLE_USER", "false") == "true"
+    let bind_raw = env_or("READEST_BIND", "0.0.0.0")
+    if parse_bind_bits(bind_raw) is .None {
+        fail ConfigError.BadBind
+    }
     Config {
-        bind_addr: env_or("READEST_BIND", "0.0.0.0"),
+        bind_addr: bind_raw,
         port,
         db_path: env_or("READEST_DB_PATH", "./data/readest.db"),
         storage_path: env_or("READEST_STORAGE_PATH", "./data/storage"),
@@ -81,11 +86,28 @@ pub fn Config.cors_config(c: Config) -> http.CorsConfig {
             }
         }
     }
+    // Rust's cors_layer stays permissive when no valid allowlist is configured.
+    if origins.len() == 0u64 {
+        origins.push("*")
+    }
     http.CorsConfig {
         allow_origins: origins,
         allow_methods: "GET, POST, PUT, PATCH, DELETE, OPTIONS",
         allow_headers: "authorization, apikey, content-type, prefer, range, x-client-info, x-upsert",
         allow_credentials: false,
         max_age_secs: .Some(86400u64),
+    }
+}
+/// Parses an IPv4 bind address into the bits expected by http.ServeOptions.
+/// Returns .None for malformed addresses and IPv6 (Blood's HTTP server binds IPv4).
+pub fn parse_bind_bits(raw: str) -> Option<u32> {
+    let ip = try {
+        std.sys.IpAddr.parse(raw)?
+    } catch {
+        _ => return .None
+    }
+    match ip {
+        .V4(addr) => .Some(std.sys.Ipv4Addr.bits(addr)),
+        .V6(_) => .None,
     }
 }
