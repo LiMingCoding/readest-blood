@@ -7,7 +7,7 @@
 ## 目录结构
 
 - `workspace.blood`：Blood 工作区根
-- `pkg/readest-backend/`：业务实现（配置、migrations、认证、PostgREST CRUD、RPC、对象存储）
+- `pkg/readest-backend/`：业务实现（配置、migrations、认证、PostgREST CRUD、RPC、对象存储、Edge TTS 代理）
 - `pkg/http`、`pkg/bsqlite`、`pkg/jwt`、`pkg/html`、`pkg/schedule`、`pkg/tls`、`pkg/verify`：vendor 自 Blood v0.0.25 上游官方包，随仓库一起版本化，避免依赖外部拉取
 
 ## 已实现接口
@@ -18,8 +18,7 @@
 | `/rest/v1/{table}` | PostgREST 风格 CRUD：`select`、过滤、`or/and`、`order`、`limit`、`offset`、`Range`、`Prefer`、`Accept: application/vnd.pgrst.object+json`、upsert、用户隔离 |
 | `/rest/v1/rpc/{fn}` | `replica_keys_list/create/forget`、`upsert_stat_pages`、`upsert_stat_pages_as`、`crdt_merge_replica`、`claim/renew/complete/fail_inbox_item`、`increment_book_share_download` |
 | `/storage/v1/object/*key` | GET/PUT/DELETE/HEAD；ETag、`If-None-Match`、`Range`、整对象原子写入、`Content-Range` 分片续传、路径穿越防护 |
-
-尚未迁移：`/api/tts`（语音合成代理）。
+| `/api/tts/edge` | GET 列出 140 组 / 310 个 Edge 声音并支持 `lang` 过滤；POST 经 WSS 合成 `audio/mpeg`，含 `Sec-MS-GEC`、SSML、429 重试与 `x-tts-word-boundaries` 词边界头 |
 
 ## 构建与测试
 
@@ -31,7 +30,7 @@ blood test pkg/readest-backend/
 cd pkg/readest-backend && blood build --release
 ```
 
-当前测试：16/16 通过。
+当前测试：32/32 通过（含本地 WebSocket mock 合成全流程测试）。
 
 ## 运行
 
@@ -62,3 +61,4 @@ READEST_STORAGE_PATH=./data/storage \
 - SQLite 以 WAL 模式打开，设置 `foreign_keys = ON` 与 5 秒 `busy_timeout`；对 bsqlite WAL lease 偶发的 `Error.Busy` 在开库处做短重试。
 - 启动时清理 24 小时前遗留的 `.part` 分片上传文件。
 - 监听 `SIGINT` / `SIGTERM`，收到信号后优雅排空连接再退出。
+- `/api/tts/edge` 使用 `http.WsConn` 同步连接 `wss://api.msedgeservices.com`，握手失败时对 429 / IO / timeout 做 3 次退避重试；词边界按 `encodeURIComponent` 编码放入响应头，超过 8192 字节时省略。

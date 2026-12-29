@@ -1,0 +1,332 @@
+namespace readest_backend
+
+priv fn tts_test_cfg(path: str) -> Config {
+    Config {
+        bind_addr: "0.0.0.0",
+        port: 54321u16,
+        db_path: path.clone(),
+        storage_path: "/tmp/readest-blood-storage",
+        jwt_secret: "test-secret-for-blood-backend-32bytes",
+        access_token_ttl_secs: 3600,
+        refresh_token_ttl_secs: 2592000,
+        single_user: true,
+        allowed_origins: "",
+    }
+}
+
+priv fn tts_clean_db(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove(path)? } catch { _ => () }
+    let _ = try { std.sys.Fs.remove("${path}-wal")? } catch { _ => () }
+    let _ = try { std.sys.Fs.remove("${path}-shm")? } catch { _ => () }
+}
+
+priv fn tts_token() -> str needs { std.sys.Clock } {
+    let claims = make_claims("11111111-1111-1111-1111-111111111111", .Some("ada@example.com"), "session", 3600i64, "access")
+    sign_jwt(claims, "test-secret-for-blood-backend-32bytes")
+}
+
+priv fn tts_body(res: http.Response) -> std.json.Value fails { std.json.Bad, std.Malformed } {
+    match res.body {
+        .Text(t) => std.json.Value.parse(t)?,
+        _ => fail std.Malformed { at: 0u64 },
+    }
+}
+
+test "tts requires authentication" {
+    let path = "/tmp/readest-blood-tts-auth.db"
+    provide { std.sys.Host, ReadestApi(tts_test_cfg(path)) } {
+        tts_clean_db(path)
+        let get = http.call(.Get, "/api/tts/edge")
+        assert get.status == 401u16
+        assert obj_str(tts_body(get)?, "error") == "Not authenticated"
+        let post = http.call(.Post, "/api/tts/edge", "", "{\"input\":\"hi\",\"voice\":\"zh-CN-XiaoxiaoNeural\"}")
+        assert post.status == 401u16
+        assert obj_str(tts_body(post)?, "error") == "Not authenticated"
+        let bad = http.call(.Get, "/api/tts/edge", "Authorization: Bearer not-a-jwt")
+        assert bad.status == 401u16
+    }
+}
+
+test "tts voices list and language filter" {
+    let path = "/tmp/readest-blood-tts-voices.db"
+    provide { std.sys.Host, ReadestApi(tts_test_cfg(path)) } {
+        tts_clean_db(path)
+        let auth = "Authorization: Bearer ${tts_token()}"
+        let res = http.call(.Get, "/api/tts/edge", auth)
+        assert res.status == 200u16
+        assert res.content_type == "application/json"
+        let body = tts_body(res)?
+        let voices = obj_get(body, "voices")
+        if voices is .List { items } {
+            assert items.len() == 310u64
+        } else {
+            assert false
+        }
+        let zh = http.call(.Get, "/api/tts/edge?lang=zh-cn", auth)
+        assert zh.status == 200u16
+        let zh_body = tts_body(zh)?
+        let zh_voices = obj_get(zh_body, "voices")
+        if zh_voices is .List { items } {
+            assert items.len() == 8u64
+            if items[0] is .Object { .. } {
+                assert obj_str(items[0], "id") == "zh-CN-XiaoxiaoNeural"
+                assert obj_str(items[0], "name") == "Xiaoxiao"
+                assert obj_str(items[0], "language") == "zh-CN"
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+    }
+}
+
+test "tts synthesize validates input and voice" {
+    let path = "/tmp/readest-blood-tts-validate.db"
+    provide { std.sys.Host, ReadestApi(tts_test_cfg(path)) } {
+        tts_clean_db(path)
+        let auth = "Authorization: Bearer ${tts_token()}"
+        let no_input = http.call(.Post, "/api/tts/edge", auth, "{\"voice\":\"zh-CN-XiaoxiaoNeural\"}")
+        assert no_input.status == 400u16
+        assert obj_str(obj_get(tts_body(no_input)?, "error"), "message") == "Missing or invalid \"input\" field"
+        let no_voice = http.call(.Post, "/api/tts/edge", auth, "{\"input\":\"hello\"}")
+        assert no_voice.status == 400u16
+        assert obj_str(obj_get(tts_body(no_voice)?, "error"), "message") == "Missing or invalid \"voice\" field"
+        let bad_voice = http.call(.Post, "/api/tts/edge", auth, "{\"input\":\"hello\",\"voice\":\"not-a-voice\"}")
+        assert bad_voice.status == 400u16
+        assert obj_str(obj_get(tts_body(bad_voice)?, "error"), "message") == "Invalid voice \"not-a-voice\". Use GET /api/tts/edge to list available voices."
+        let bad_json = http.call(.Post, "/api/tts/edge", auth, "not json")
+        assert bad_json.status == 400u16
+    }
+}
+
+test "sec ms gec has expected shape" {
+    let token = generate_sec_ms_gec(1_700_000_000i64)
+    let parts = std.text.split(token, "-")
+    assert parts.len() == 2u64
+    assert parts[0].len() == 16u64
+    assert parts[1].len() == 64u64
+    assert token == generate_sec_ms_gec(1_700_000_000i64)
+}
+
+test "voice name derivation matches rust" {
+    assert voice_name("en-US", "en-US-AvaNeural") == "Ava"
+    assert voice_name("en-US", "en-US-BrianMultilingualNeural") == "Brian"
+    assert voice_name("en-IN", "en-IN-NeerjaExpressiveNeural") == "Neerja"
+    assert voice_name("zh-CN", "zh-CN-liaoning-XiaobeiNeural") == "liaoning-Xiaobei"
+    assert is_valid_voice("zh-CN-XiaoxiaoNeural")
+    assert !is_valid_voice("zh-CN-NotAVoice")
+}
+
+test "escape xml and encode uri component" {
+    assert escape_xml("a < b & c \" d") == "a &lt; b &amp; c &quot; d"
+    assert encode_uri_component("中 a&b") == "%E4%B8%AD%20a%26b"
+    assert encode_uri_component("A-Z_0.9!~*'()") == "A-Z_0.9!~*'()"
+}
+
+test "speed to rate mapping matches rust" {
+    assert speed_to_rate(1.0) == 1.0
+    assert speed_to_rate(0.25) == 0.5
+    assert speed_to_rate(4.0) == 2.0
+    assert speed_to_rate(0.0) == 0.5
+    assert speed_to_rate(9.0) == 2.0
+    assert speed_to_rate(2.5) == 1.5
+}
+
+test "gen ssml embeds escaped text and rate" {
+    let ssml = gen_ssml("zh-CN", "a < b & 你好", "zh-CN-XiaoxiaoNeural", 1.25)
+    assert ssml.contains("xml:lang=\"zh-CN\"")
+    assert ssml.contains("name=\"zh-CN-XiaoxiaoNeural\"")
+    assert ssml.contains("rate=\"1.25\"")
+    assert ssml.contains("a &lt; b &amp; 你好")
+}
+
+test "parse audio metadata and split message" {
+    let body = "{\"Metadata\":[{\"Type\":\"WordBoundary\",\"Data\":{\"Offset\":123,\"Duration\":456,\"text\":{\"Text\":\"hello\"}}},{\"Type\":\"SentenceBoundary\",\"Data\":{\"Offset\":1}}]}"
+    let bounds: Vec<WordBoundary> = []
+    parse_audio_metadata(body, mut bounds)
+    assert bounds.len() == 1u64
+    assert bounds[0].offset == 123i64
+    assert bounds[0].duration == 456i64
+    assert bounds[0].text == "hello"
+    let (headers, text) = split_message("Path: audio.metadata\r\nContent-Type: application/json\r\n\r\n{\"a\":1}\n")
+    assert header_value(headers, "Path") == "audio.metadata"
+    assert std.text.trim(text) == "{\"a\":1}"
+}
+
+test "canonical lang and resolve lang" {
+    match canonical_lang("zh-cn") {
+        .Some(l) => assert l == "zh-CN",
+        .None => assert false,
+    }
+    match canonical_lang("EN-us") {
+        .Some(l) => assert l == "en-US",
+        .None => assert false,
+    }
+    match canonical_lang("xx-XX") {
+        .Some(_) => assert false,
+        .None => (),
+    }
+    assert resolve_lang("zh-CN-XiaoxiaoNeural", "zh-cn") == "zh-CN"
+    assert resolve_lang("zh-CN-XiaoxiaoNeural", "en-US") == "en-US"
+    assert resolve_lang("zh-CN-XiaoxiaoNeural", "xx-XX") == "zh-CN"
+    assert resolve_lang("zh-CN-XiaoxiaoNeural", "") == "zh-CN"
+}
+
+test "retryable connect error detects rate limit and io" {
+    assert is_retryable_connect_error("WebSocket error occurred: HTTP error: 429 Too Many Requests")
+    assert is_retryable_connect_error("WebSocket error occurred: IO error: Connection reset by peer")
+    assert is_retryable_connect_error("WebSocket error occurred: timed out")
+    assert !is_retryable_connect_error("WebSocket error occurred: HTTP error: 403 Forbidden")
+    assert !is_retryable_connect_error("WebSocket error occurred: HTTP error: 401 Unauthorized")
+}
+
+priv fn tts_mock_server(listener: std.os.Fd, dl: u64) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, tls.Error, std.io.TooLong, std.Malformed } {
+    std.sys.Net.set_nonblocking(listener, true)?
+    let tries = 0u64
+    let sfd: std.os.Fd = loop {
+        if tries >= 1000u64 {
+            fail std.sys.io(std.sys.IoKind.TimedOut, "accept timed out")
+        }
+        let got: Result<std.os.Fd, std.sys.IoError> = try {
+            .Ok(std.sys.Net.accept_nonblocking(listener)?)
+        } catch {
+            err => .Err(err)
+        }
+        match move got {
+            .Ok(fd) => break fd,
+            .Err(_) => std.time.sleep(std.time.millis(2i64)),
+        }
+        tries += 1u64
+    }
+    let sock: http.Socket = http.Socket.from_fd(move sfd)?
+    defer sock.close_before(dl)
+    let client_key: str = ""
+    loop {
+        let .Some(line) = sock.read_line_str(4096u64, dl)? else { return "eof before upgrade head" }
+        if line.len() == 0u64 { break }
+        if line.starts_with("Sec-WebSocket-Key: ") {
+            client_key = line[19u64..line.len()].clone()
+        }
+    }
+    if client_key.len() == 0u64 { return "missing Sec-WebSocket-Key" }
+    let accept = http.websocket_accept_key(client_key)
+    let resp: std.bytes.Bytes = std.bytes.Bytes.new()
+    resp.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ")
+    resp.push_str(accept)
+    resp.push_str("\r\n\r\n")
+    sock.write_all(resp.view_of(), dl)?
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let messages: Vec<str> = []
+    while messages.len() < 2u64 {
+        let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+        let n: u64 = sock.read(mut chunk, 4096u64, dl)?
+        if n == 0u64 { return "early eof" }
+        rx.push_bytes(chunk.view_of())
+        loop {
+            let dec: http.WsDecoded = http.ws_decode_frame(rx.view_of(), 65536u64)
+            match move dec {
+                .Incomplete => break,
+                .Malformed | .TooLarge { .. } => return "bad client frame",
+                .Frame { frame, consumed } => {
+                    rx.consume(consumed)
+                    if frame.opcode == http.WS_OPCODE_TEXT {
+                        messages.push(std.text.from_utf8_slice(frame.payload.view_of())?)
+                    }
+                },
+            }
+        }
+    }
+    if !std.text.contains(messages[0], "Path: speech.config") { return "missing speech.config" }
+    if !std.text.contains(messages[1], "Path: ssml") { return "missing ssml" }
+    if !std.text.contains(messages[1], "a &lt; b &amp; 中") { return "bad ssml escaping" }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let metadata = "{\"Metadata\":[{\"Type\":\"WordBoundary\",\"Data\":{\"Offset\":10,\"Duration\":20,\"text\":{\"Text\":\"hello\"}}}]}"
+    let meta_msg: str = "Path: audio.metadata\r\n\r\n${metadata}"
+    http.ws_encode_frame_into(mut out, true, http.WS_OPCODE_TEXT, std.bytes.of_str(meta_msg).view_of(), .None)
+    let audio_bytes: Vec<u8> = [0u8, 0u8, 0xffu8, 0xfbu8, 0x90u8, 0x64u8]
+    http.ws_encode_frame_into(mut out, true, http.WS_OPCODE_BINARY, audio_bytes.view_of(), .None)
+    let end_msg: str = "Path: turn.end\r\n\r\n"
+    http.ws_encode_frame_into(mut out, true, http.WS_OPCODE_TEXT, std.bytes.of_str(end_msg).view_of(), .None)
+    sock.write_all(out.view_of(), dl)?
+    let rx2: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+        let n: u64 = sock.read(mut chunk, 4096u64, dl)?
+        if n == 0u64 { break }
+        rx2.push_bytes(chunk.view_of())
+        loop {
+            let dec: http.WsDecoded = http.ws_decode_frame(rx2.view_of(), 65536u64)
+            match move dec {
+                .Incomplete => break,
+                .Malformed | .TooLarge { .. } => return "bad closing frame",
+                .Frame { frame, consumed } => {
+                    rx2.consume(consumed)
+                    if frame.opcode == http.WS_OPCODE_CLOSE {
+                        let reply = http.ws_encode_frame(true, http.WS_OPCODE_CLOSE, frame.payload.view_of(), .None)
+                        let _: Option<()> = try sock.write_all(reply.view_of(), dl)
+                        return ""
+                    }
+                },
+            }
+        }
+    }
+    ""
+}
+
+test "synthesize edge protocol against local websocket server" {
+    provide {
+        std.sys.Host,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4i32 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let dl: u64 = http.read_deadline(std.sys.Clock.now(), 5_000u64)
+        let url: str = "ws://127.0.0.1:${port}/tts"
+        let cfg: http.WsDialConfig = http.WsDialConfig {
+            allow_insecure: true,
+            allow_private_ips: true,
+            connect_timeout_ms: 3_000u64,
+        }
+        let (cli_res, srv_err): (Result<TtsAudio, TtsError>, str) = scope {
+            let srv: std.tasks.Task<str, std.tasks.NoError> = fork {
+                try {
+                    tts_mock_server(listener, dl)?
+                } catch {
+                    _ => "server failed"
+                }
+            }
+            let cli: Result<TtsAudio, TtsError> = try {
+                .Ok(synthesize_edge_at(url, cfg, "zh-CN", "a < b & 中", "zh-CN-XiaoxiaoNeural", 1.0)?)
+            } catch {
+                err => .Err(err)
+            }
+            let se: str = match std.tasks.Task.join<str, std.tasks.NoError>(move srv) {
+                .Ok(msg) => msg,
+                .Err { .. } => "server task failed",
+            }
+            (cli, se)
+        }
+        assert srv_err == ""
+        match cli_res {
+            .Err(err) => {
+                let msg: str = ""
+                err.show(mut msg)
+                std.sys.Stdio.eprintln("tts test client error: ${msg}")
+                assert false
+            },
+            .Ok(out) => {
+                assert out.audio.len() == 4u64
+                assert out.audio[0] == 0xffu8
+                assert out.audio[3] == 0x64u8
+                assert out.boundaries.len() == 1u64
+                assert out.boundaries[0].offset == 10i64
+                assert out.boundaries[0].duration == 20i64
+                assert out.boundaries[0].text == "hello"
+            },
+        }
+    }
+}

@@ -1,0 +1,729 @@
+namespace readest_backend
+
+// Edge Read Aloud protocol, mirroring apps/readest-server/src/tts/edge.rs.
+const EDGE_SPEECH_URL: str = "wss://api.msedgeservices.com/tts/cognitiveservices/websocket/v1"
+const EDGE_API_TOKEN: str = "6A5AA1D4EAFF4E9FB37E23D68491D6F4"
+const CHROMIUM_FULL_VERSION: str = "143.0.3650.75"
+const CHROMIUM_MAJOR_VERSION: str = "143"
+const MAX_CONNECT_ATTEMPTS: u8 = 3u8
+const WIN_EPOCH_OFFSET: i64 = 11644473600i64
+const S_TO_100NS: i64 = 10000000i64
+const GEC_PREFIX: str = "Copyright (C) Microsoft Corporation. All rights reserved."
+const WORD_BOUNDARIES_MAX_LEN: u64 = 8192u64
+const TTS_CONNECT_TIMEOUT_MS: u64 = 10_000u64
+const TTS_SEND_TIMEOUT_MS: u64 = 10_000u64
+const TTS_READ_TIMEOUT_MS: u64 = 30_000u64
+
+@derive(Eq, Show)
+pub struct WordBoundary {
+    pub offset: i64
+    pub duration: i64
+    pub text: str
+}
+
+pub struct TtsAudio {
+    pub audio: Vec<u8>
+    pub boundaries: Vec<WordBoundary>
+}
+
+@derive(Eq, Show)
+pub struct TtsError {
+    pub message: str
+}
+
+// Microsoft's voices/list (2026-12-15), kept in sync with apps/readest-server/src/tts/edge.rs.
+priv fn voice_groups() -> Vec<(str, Vec<str>)> {
+    [
+    ("af-ZA", ["af-ZA-AdriNeural", "af-ZA-WillemNeural"]),
+    ("am-ET", ["am-ET-AmehaNeural", "am-ET-MekdesNeural"]),
+    ("ar-AE", ["ar-AE-FatimaNeural", "ar-AE-HamdanNeural"]),
+    ("ar-BH", ["ar-BH-AliNeural", "ar-BH-LailaNeural"]),
+    ("ar-DZ", ["ar-DZ-AminaNeural", "ar-DZ-IsmaelNeural"]),
+    ("ar-EG", ["ar-EG-SalmaNeural", "ar-EG-ShakirNeural"]),
+    ("ar-IQ", ["ar-IQ-BasselNeural", "ar-IQ-RanaNeural"]),
+    ("ar-JO", ["ar-JO-SanaNeural", "ar-JO-TaimNeural"]),
+    ("ar-KW", ["ar-KW-FahedNeural", "ar-KW-NouraNeural"]),
+    ("ar-LB", ["ar-LB-LaylaNeural", "ar-LB-RamiNeural"]),
+    ("ar-LY", ["ar-LY-ImanNeural", "ar-LY-OmarNeural"]),
+    ("ar-MA", ["ar-MA-JamalNeural", "ar-MA-MounaNeural"]),
+    ("ar-OM", ["ar-OM-AbdullahNeural", "ar-OM-AyshaNeural"]),
+    ("ar-QA", ["ar-QA-AmalNeural", "ar-QA-MoazNeural"]),
+    ("ar-SA", ["ar-SA-HamedNeural", "ar-SA-ZariyahNeural"]),
+    ("ar-SY", ["ar-SY-AmanyNeural", "ar-SY-LaithNeural"]),
+    ("ar-TN", ["ar-TN-HediNeural", "ar-TN-ReemNeural"]),
+    ("ar-YE", ["ar-YE-MaryamNeural", "ar-YE-SalehNeural"]),
+    ("az-AZ", ["az-AZ-BabekNeural", "az-AZ-BanuNeural"]),
+    ("bg-BG", ["bg-BG-BorislavNeural", "bg-BG-KalinaNeural"]),
+    ("bn-BD", ["bn-BD-NabanitaNeural", "bn-BD-PradeepNeural"]),
+    ("bn-IN", ["bn-IN-BashkarNeural", "bn-IN-TanishaaNeural"]),
+    ("bs-BA", ["bs-BA-GoranNeural", "bs-BA-VesnaNeural"]),
+    ("ca-ES", ["ca-ES-EnricNeural", "ca-ES-JoanaNeural"]),
+    ("cs-CZ", ["cs-CZ-AntoninNeural", "cs-CZ-VlastaNeural"]),
+    ("cy-GB", ["cy-GB-AledNeural", "cy-GB-NiaNeural"]),
+    ("da-DK", ["da-DK-ChristelNeural", "da-DK-JeppeNeural"]),
+    ("de-AT", ["de-AT-IngridNeural", "de-AT-JonasNeural"]),
+    ("de-CH", ["de-CH-JanNeural", "de-CH-LeniNeural"]),
+    ("de-DE", ["de-DE-ChristophNeural", "de-DE-TanjaNeural"]),
+    ("el-GR", ["el-GR-AthinaNeural", "el-GR-NestorasNeural"]),
+    ("en-AU", ["en-AU-NatashaNeural", "en-AU-WilliamMultilingualNeural"]),
+    ("en-CA", ["en-CA-ClaraNeural", "en-CA-LiamNeural"]),
+    ("en-GB", ["en-GB-HollieNeural", "en-GB-OliverNeural"]),
+    ("en-HK", ["en-HK-SamNeural", "en-HK-YanNeural"]),
+    ("en-IE", ["en-IE-ConnorNeural", "en-IE-EmilyNeural"]),
+    ("en-IN", ["en-IN-NeerjaExpressiveNeural", "en-IN-NeerjaNeural", "en-IN-PrabhatNeural"]),
+    ("en-KE", ["en-KE-AsiliaNeural", "en-KE-ChilembaNeural"]),
+    ("en-NG", ["en-NG-AbeoNeural", "en-NG-EzinneNeural"]),
+    ("en-NZ", ["en-NZ-MitchellNeural", "en-NZ-MollyNeural"]),
+    ("en-PH", ["en-PH-JamesNeural", "en-PH-RosaNeural"]),
+    ("en-SG", ["en-SG-LunaNeural", "en-SG-WayneNeural"]),
+    ("en-TZ", ["en-TZ-ElimuNeural", "en-TZ-ImaniNeural"]),
+    ("en-US", ["en-US-AnaNeural", "en-US-AndrewMultilingualNeural", "en-US-AndrewNeural", "en-US-AriaNeural", "en-US-AvaMultilingualNeural", "en-US-AvaNeural", "en-US-BrianMultilingualNeural", "en-US-BrianNeural", "en-US-ChristopherNeural", "en-US-EmmaMultilingualNeural", "en-US-EmmaNeural", "en-US-EricNeural", "en-US-GuyNeural", "en-US-JennyNeural", "en-US-MichelleNeural", "en-US-RogerNeural", "en-US-SteffanNeural"]),
+    ("en-ZA", ["en-ZA-LeahNeural", "en-ZA-LukeNeural"]),
+    ("es-AR", ["es-AR-ElenaNeural", "es-AR-TomasNeural"]),
+    ("es-BO", ["es-BO-MarceloNeural", "es-BO-SofiaNeural"]),
+    ("es-CL", ["es-CL-CatalinaNeural", "es-CL-LorenzoNeural"]),
+    ("es-CO", ["es-CO-GonzaloNeural", "es-CO-SalomeNeural"]),
+    ("es-CR", ["es-CR-JuanNeural", "es-CR-MariaNeural"]),
+    ("es-CU", ["es-CU-BelkysNeural", "es-CU-ManuelNeural"]),
+    ("es-DO", ["es-DO-EmilioNeural", "es-DO-RamonaNeural"]),
+    ("es-EC", ["es-EC-AndreaNeural", "es-EC-LuisNeural"]),
+    ("es-ES", ["es-ES-AlvaroNeural", "es-ES-ElviraNeural", "es-ES-XimenaNeural"]),
+    ("es-GQ", ["es-GQ-JavierNeural", "es-GQ-TeresaNeural"]),
+    ("es-GT", ["es-GT-AndresNeural", "es-GT-MartaNeural"]),
+    ("es-HN", ["es-HN-CarlosNeural", "es-HN-KarlaNeural"]),
+    ("es-MX", ["es-MX-DaliaNeural", "es-MX-JorgeNeural"]),
+    ("es-NI", ["es-NI-FedericoNeural", "es-NI-YolandaNeural"]),
+    ("es-PA", ["es-PA-MargaritaNeural", "es-PA-RobertoNeural"]),
+    ("es-PE", ["es-PE-AlexNeural", "es-PE-CamilaNeural"]),
+    ("es-PR", ["es-PR-KarinaNeural", "es-PR-VictorNeural"]),
+    ("es-PY", ["es-PY-MarioNeural", "es-PY-TaniaNeural"]),
+    ("es-SV", ["es-SV-LorenaNeural", "es-SV-RodrigoNeural"]),
+    ("es-US", ["es-US-AlonsoNeural", "es-US-PalomaNeural"]),
+    ("es-UY", ["es-UY-MateoNeural", "es-UY-ValentinaNeural"]),
+    ("es-VE", ["es-VE-PaolaNeural", "es-VE-SebastianNeural"]),
+    ("et-EE", ["et-EE-AnuNeural", "et-EE-KertNeural"]),
+    ("fa-IR", ["fa-IR-DilaraNeural", "fa-IR-FaridNeural"]),
+    ("fi-FI", ["fi-FI-HarriNeural", "fi-FI-NooraNeural"]),
+    ("fil-PH", ["fil-PH-AngeloNeural", "fil-PH-BlessicaNeural"]),
+    ("fr-BE", ["fr-BE-CharlineNeural", "fr-BE-GerardNeural"]),
+    ("fr-CA", ["fr-CA-AntoineNeural", "fr-CA-JeanNeural", "fr-CA-SylvieNeural", "fr-CA-ThierryNeural"]),
+    ("fr-CH", ["fr-CH-ArianeNeural", "fr-CH-FabriceNeural"]),
+    ("fr-FR", ["fr-FR-YvesNeural", "fr-FR-YvetteNeural"]),
+    ("ga-IE", ["ga-IE-ColmNeural", "ga-IE-OrlaNeural"]),
+    ("gl-ES", ["gl-ES-RoiNeural", "gl-ES-SabelaNeural"]),
+    ("gu-IN", ["gu-IN-DhwaniNeural", "gu-IN-NiranjanNeural"]),
+    ("he-IL", ["he-IL-AvriNeural", "he-IL-HilaNeural"]),
+    ("hi-IN", ["hi-IN-MadhurNeural", "hi-IN-SwaraNeural"]),
+    ("hr-HR", ["hr-HR-GabrijelaNeural", "hr-HR-SreckoNeural"]),
+    ("hu-HU", ["hu-HU-NoemiNeural", "hu-HU-TamasNeural"]),
+    ("id-ID", ["id-ID-ArdiNeural", "id-ID-GadisNeural"]),
+    ("is-IS", ["is-IS-GudrunNeural", "is-IS-GunnarNeural"]),
+    ("it-IT", ["it-IT-DiegoNeural", "it-IT-IsabellaNeural"]),
+    ("iu-Cans-CA", ["iu-Cans-CA-SiqiniqNeural", "iu-Cans-CA-TaqqiqNeural"]),
+    ("iu-Latn-CA", ["iu-Latn-CA-SiqiniqNeural", "iu-Latn-CA-TaqqiqNeural"]),
+    ("ja-JP", ["ja-JP-KeitaNeural", "ja-JP-NanamiNeural"]),
+    ("jv-ID", ["jv-ID-DimasNeural", "jv-ID-SitiNeural"]),
+    ("ka-GE", ["ka-GE-EkaNeural", "ka-GE-GiorgiNeural"]),
+    ("kk-KZ", ["kk-KZ-AigulNeural", "kk-KZ-DauletNeural"]),
+    ("km-KH", ["km-KH-PisethNeural", "km-KH-SreymomNeural"]),
+    ("kn-IN", ["kn-IN-GaganNeural", "kn-IN-SapnaNeural"]),
+    ("ko-KR", ["ko-KR-HyunsuMultilingualNeural", "ko-KR-InJoonNeural", "ko-KR-SunHiNeural"]),
+    ("lo-LA", ["lo-LA-ChanthavongNeural", "lo-LA-KeomanyNeural"]),
+    ("lt-LT", ["lt-LT-LeonasNeural", "lt-LT-OnaNeural"]),
+    ("lv-LV", ["lv-LV-EveritaNeural", "lv-LV-NilsNeural"]),
+    ("mk-MK", ["mk-MK-AleksandarNeural", "mk-MK-MarijaNeural"]),
+    ("ml-IN", ["ml-IN-MidhunNeural", "ml-IN-SobhanaNeural"]),
+    ("mn-MN", ["mn-MN-BataaNeural", "mn-MN-YesuiNeural"]),
+    ("mr-IN", ["mr-IN-AarohiNeural", "mr-IN-ManoharNeural"]),
+    ("ms-MY", ["ms-MY-OsmanNeural", "ms-MY-YasminNeural"]),
+    ("mt-MT", ["mt-MT-GraceNeural", "mt-MT-JosephNeural"]),
+    ("my-MM", ["my-MM-NilarNeural", "my-MM-ThihaNeural"]),
+    ("nb-NO", ["nb-NO-FinnNeural", "nb-NO-PernilleNeural"]),
+    ("ne-NP", ["ne-NP-HemkalaNeural", "ne-NP-SagarNeural"]),
+    ("nl-BE", ["nl-BE-ArnaudNeural", "nl-BE-DenaNeural"]),
+    ("nl-NL", ["nl-NL-ColetteNeural", "nl-NL-FennaNeural", "nl-NL-MaartenNeural"]),
+    ("pl-PL", ["pl-PL-MarekNeural", "pl-PL-ZofiaNeural"]),
+    ("ps-AF", ["ps-AF-GulNawazNeural", "ps-AF-LatifaNeural"]),
+    ("pt-BR", ["pt-BR-AntonioNeural", "pt-BR-FranciscaNeural", "pt-BR-ThalitaMultilingualNeural"]),
+    ("pt-PT", ["pt-PT-DuarteNeural", "pt-PT-RaquelNeural"]),
+    ("ro-RO", ["ro-RO-AlinaNeural", "ro-RO-EmilNeural"]),
+    ("ru-RU", ["ru-RU-DmitryNeural", "ru-RU-SvetlanaNeural"]),
+    ("si-LK", ["si-LK-SameeraNeural", "si-LK-ThiliniNeural"]),
+    ("sk-SK", ["sk-SK-LukasNeural", "sk-SK-ViktoriaNeural"]),
+    ("sl-SI", ["sl-SI-PetraNeural", "sl-SI-RokNeural"]),
+    ("so-SO", ["so-SO-MuuseNeural", "so-SO-UbaxNeural"]),
+    ("sq-AL", ["sq-AL-AnilaNeural", "sq-AL-IlirNeural"]),
+    ("sr-RS", ["sr-RS-NicholasNeural", "sr-RS-SophieNeural"]),
+    ("su-ID", ["su-ID-JajangNeural", "su-ID-TutiNeural"]),
+    ("sv-SE", ["sv-SE-MattiasNeural", "sv-SE-SofieNeural"]),
+    ("sw-KE", ["sw-KE-RafikiNeural", "sw-KE-ZuriNeural"]),
+    ("sw-TZ", ["sw-TZ-DaudiNeural", "sw-TZ-RehemaNeural"]),
+    ("ta-IN", ["ta-IN-PallaviNeural", "ta-IN-ValluvarNeural"]),
+    ("ta-LK", ["ta-LK-KumarNeural", "ta-LK-SaranyaNeural"]),
+    ("ta-MY", ["ta-MY-KaniNeural", "ta-MY-SuryaNeural"]),
+    ("ta-SG", ["ta-SG-AnbuNeural", "ta-SG-VenbaNeural"]),
+    ("te-IN", ["te-IN-MohanNeural", "te-IN-ShrutiNeural"]),
+    ("th-TH", ["th-TH-NiwatNeural", "th-TH-PremwadeeNeural"]),
+    ("tr-TR", ["tr-TR-AhmetNeural", "tr-TR-EmelNeural"]),
+    ("uk-UA", ["uk-UA-OstapNeural", "uk-UA-PolinaNeural"]),
+    ("ur-IN", ["ur-IN-GulNeural", "ur-IN-SalmanNeural"]),
+    ("ur-PK", ["ur-PK-AsadNeural", "ur-PK-UzmaNeural"]),
+    ("uz-UZ", ["uz-UZ-MadinaNeural", "uz-UZ-SardorNeural"]),
+    ("vi-VN", ["vi-VN-HoaiMyNeural", "vi-VN-NamMinhNeural"]),
+    ("zh-CN", ["zh-CN-XiaoxiaoNeural", "zh-CN-XiaoyiNeural", "zh-CN-YunjianNeural", "zh-CN-YunxiNeural", "zh-CN-YunxiaNeural", "zh-CN-YunyangNeural", "zh-CN-liaoning-XiaobeiNeural", "zh-CN-shaanxi-XiaoniNeural"]),
+    ("zh-HK", ["zh-HK-HiuGaaiNeural", "zh-HK-HiuMaanNeural", "zh-HK-WanLungNeural"]),
+    ("zh-TW", ["zh-TW-HsiaoChenNeural", "zh-TW-HsiaoYuNeural", "zh-TW-YunJheNeural"]),
+    ("zu-ZA", ["zu-ZA-ThandoNeural", "zu-ZA-ThembaNeural"]),
+    ]
+}
+
+priv fn tts_not_authenticated() -> http.Response {
+    let obj = std.json.object()
+    obj.push("error", .Str { value: "Not authenticated" })
+    http.Response.json(401u16, obj.finish())
+}
+
+priv fn tts_invalid_request(message: str) -> http.Response {
+    let err = std.json.object()
+    err.push("message", .Str { value: message.clone() })
+    err.push("type", .Str { value: "invalid_request_error" })
+    let obj = std.json.object()
+    obj.push("error", err.finish())
+    http.Response.json(400u16, obj.finish())
+}
+
+priv fn tts_internal_error(message: str) -> http.Response {
+    let err = std.json.object()
+    err.push("message", .Str { value: message.clone() })
+    err.push("type", .Str { value: "internal_error" })
+    let obj = std.json.object()
+    obj.push("error", err.finish())
+    http.Response.json(500u16, obj.finish())
+}
+
+priv fn tts_require_auth(req: http.Request, cfg: Config) -> Result<u8, http.Response>
+    needs { std.sys.Clock } {
+    let token = bearer_from(req)
+    if token is .None { return .Err(tts_not_authenticated()) }
+    let claims = claims_of(token ?? "", cfg.jwt_secret)
+    if claims is .None { return .Err(tts_not_authenticated()) }
+    .Ok(0u8)
+}
+
+priv fn voice_name(lang: str, id: str) -> str {
+    let prefix = "${lang}-"
+    let without = std.text.strip_prefix(id, prefix) ?? id
+    let without_neural = std.text.strip_suffix(without, "Neural") ?? without
+    let without_multi = std.text.strip_suffix(without_neural, "Multilingual") ?? without_neural
+    std.text.strip_suffix(without_multi, "Expressive") ?? without_multi
+}
+
+pub fn is_valid_voice(voice: str) -> bool {
+    for group in voice_groups() {
+        for id in group.1.view_of() {
+            if id == voice { return true }
+        }
+    }
+    false
+}
+
+priv fn lang_for_voice(voice: str) -> str {
+    for group in voice_groups() {
+        for id in group.1.view_of() {
+            if id == voice { return group.0.clone() }
+        }
+    }
+    "en-US"
+}
+
+pub fn canonical_lang(requested: str) -> Option<str> {
+    for group in voice_groups() {
+        if std.text.eq_ignore_ascii_case(group.0, requested) {
+            return .Some(group.0.clone())
+        }
+    }
+    .None
+}
+
+pub fn resolve_lang(voice: str, requested: str) -> str {
+    if requested.len() > 0u64 {
+        match canonical_lang(requested) {
+            .Some(l) => return l,
+            .None => (),
+        }
+    }
+    lang_for_voice(voice)
+}
+
+pub fn escape_xml(text: str) -> str {
+    let out = std.text.replace(text, "&", "&amp;")
+    let out = std.text.replace(out, "<", "&lt;")
+    let out = std.text.replace(out, ">", "&gt;")
+    std.text.replace(out, "\"", "&quot;")
+}
+
+pub fn gen_ssml(lang: str, text: str, voice: str, rate: f64) -> str {
+    let rate_str: str = ""
+    std.text.push_f64_shortest(mut rate_str, rate)
+    "<speak version=\"1.0\" xml:lang=\"${lang}\"><voice name=\"${voice}\"><prosody rate=\"${rate_str}\">${escape_xml(text)}</prosody></voice></speak>"
+}
+
+pub fn speed_to_rate(speed: f64) -> f64 {
+    let clamped = std.f64.clamp(speed, 0.25, 4.0)
+    if clamped <= 1.0 {
+        0.5 + ((clamped - 0.25) / (1.0 - 0.25)) * (1.0 - 0.5)
+    } else {
+        1.0 + ((clamped - 1.0) / (4.0 - 1.0)) * (2.0 - 1.0)
+    }
+}
+
+pub fn encode_uri_component(s: str) -> str {
+    let out: str = ""
+    let bytes = std.bytes.of_str(s)
+    for b in bytes.view_of() {
+        let keep = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+            || (b >= 48u8 && b <= 57u8)
+            || b == 45u8 || b == 95u8 || b == 46u8 || b == 33u8 || b == 126u8
+            || b == 42u8 || b == 39u8 || b == 40u8 || b == 41u8
+        if keep {
+            std.text.push_char(mut out, std.text.Char(b.to_u32()))
+        } else {
+            std.text.push(mut out, "%${std.text.fmt_hex_u64_upper(b.to_u64(), 2u64)}")
+        }
+    }
+    out
+}
+
+priv fn obj_f64(v: std.json.Value, key: str) -> Option<f64> {
+    let f = obj_get(v, key)
+    if f is .Number { value } {
+        try {
+            .Some(std.num.parse_f64(value.text)?)
+        } catch {
+            _ => .None
+        }
+    } else {
+        .None
+    }
+}
+
+priv fn build_audio_response(move result: TtsAudio) -> http.Response {
+    let len = result.audio.len()
+    let headers: str = "Content-Length: ${len}\r\n"
+    let boundaries_json = std.json.Value.encode(boundaries_as_json(result))
+    let encoded = encode_uri_component(boundaries_json)
+    let headers = if encoded.len() <= WORD_BOUNDARIES_MAX_LEN {
+        "Content-Length: ${len}\r\nX-Tts-Word-Boundaries: ${encoded}\r\n"
+    } else {
+        headers
+    }
+    http.Response {
+        status: 200u16,
+        content_type: "audio/mpeg",
+        headers,
+        body: http.Body.Bytes(result.audio),
+    }
+}
+
+priv fn boundaries_as_json(a: TtsAudio) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    for b in a.boundaries.view_of() {
+        let obj = std.json.object()
+        obj.push("offset", std.json.Value.from_i64(b.offset))
+        obj.push("duration", std.json.Value.from_i64(b.duration))
+        obj.push("text", .Str { value: b.text.clone() })
+        out.push(obj.finish())
+    }
+    .List { items: out }
+}
+
+// --- Sec-MS-GEC derivation ---
+
+priv fn rol16(x: u32) -> u32 {
+    std.u32.rotate_left(x, 16u32)
+}
+
+priv fn to_words_le(data: [u8]) -> Vec<u32> {
+    let words: Vec<u32> = []
+    let padded_len = ((data.len + 7u64) / 8u64) * 8u64
+    let i = 0u64
+    while i < padded_len {
+        let b0: u32 = if i < data.len { data[i].to_u32() } else { 0u32 }
+        let b1: u32 = if i + 1u64 < data.len { data[i + 1u64].to_u32() } else { 0u32 }
+        let b2: u32 = if i + 2u64 < data.len { data[i + 2u64].to_u32() } else { 0u32 }
+        let b3: u32 = if i + 3u64 < data.len { data[i + 3u64].to_u32() } else { 0u32 }
+        words.push(b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32))
+        i += 4u64
+    }
+    words
+}
+
+priv fn le_u32(bytes: [u8], at: u64) -> u32 {
+    bytes[at].to_u32()
+        | (bytes[at + 1u64].to_u32() << 8u32)
+        | (bytes[at + 2u64].to_u32() << 16u32)
+        | (bytes[at + 3u64].to_u32() << 24u32)
+}
+
+priv fn cs64_word_swap(words: [u32], a: u32, b: u32) -> (u32, u32) {
+    let acc: u32 = 0u32
+    let last: u32 = 0u32
+    let i = 0u64
+    while i < words.len {
+        let x = words[i]
+        let y = words[i + 1u64]
+        let t0 = std.u32.wrapping_mul(rol16(x), 0xef0569fbu32)
+        let t1 = rol16(std.u32.wrapping_add(t0, std.u32.wrapping_mul(x, a)))
+        let q0 = std.u32.wrapping_mul(t1, 0x76f50f34u32)
+        acc = std.u32.wrapping_add(
+            std.u32.wrapping_add(acc, std.u32.wrapping_mul(rol16(q0), 0xc3efea97u32)),
+            q0,
+        )
+        let u0 = std.u32.wrapping_mul(rol16(y), 0xc31713dbu32)
+        let u1 = rol16(std.u32.wrapping_add(u0, std.u32.wrapping_mul(y, b)))
+        let q1 = std.u32.wrapping_mul(u1, 0x1881ce3cu32)
+        last = std.u32.wrapping_add(
+            std.u32.wrapping_mul(rol16(q1), 0x35bd1ec9u32),
+            q1,
+        )
+        acc = std.u32.wrapping_add(acc, last)
+        i += 2u64
+    }
+    (last, acc)
+}
+
+priv fn cs64_reversible(words: [u32], a: u32, b: u32) -> (u32, u32) {
+    let state: u32 = 0u32
+    let acc: u32 = 0u32
+    let i = 0u64
+    while i < words.len {
+        state = std.u32.wrapping_mul(std.u32.wrapping_add(state, words[i]), a)
+        state = std.u32.wrapping_mul(rol16(state), 0xcf98b111u32)
+        state = std.u32.wrapping_mul(rol16(state), 0x87085b9fu32)
+        state = std.u32.wrapping_mul(rol16(state), 0x12ceb96du32)
+        state = std.u32.wrapping_mul(rol16(state), 0x257e1d83u32)
+        let t0 = std.u32.wrapping_mul(std.u32.wrapping_add(words[i + 1u64], state), b)
+        let t1 = std.u32.wrapping_mul(rol16(t0), 0xa27416f5u32)
+        let t2 = rol16(std.u32.wrapping_mul(rol16(t1), 0xd38396ffu32))
+        acc = std.u32.wrapping_add(acc, state)
+        state = std.u32.wrapping_mul(rol16(std.u32.wrapping_mul(t2, 0x7c932b89u32)), 0xbfa49f69u32)
+        acc = std.u32.wrapping_add(acc, state)
+        i += 2u64
+    }
+    (state, acc)
+}
+
+pub fn generate_sec_ms_gec(now_unix_secs: i64) -> str {
+    let ticks = now_unix_secs + WIN_EPOCH_OFFSET
+    ticks -= ticks % 300i64
+    ticks *= S_TO_100NS
+    let data = "${GEC_PREFIX}${std.text.show(ticks)}${EDGE_API_TOKEN}"
+    let bytes = std.bytes.of_str(data)
+    let digest = std.crypto.sha256(bytes.view_of())
+    let words = to_words_le(bytes.view_of())
+    let a = le_u32(digest, 0u64) | 1u32
+    let b = le_u32(digest, 4u64) | 1u32
+    let (s0, s1) = cs64_word_swap(words.view_of(), a, b)
+    let (r0, r1) = cs64_reversible(words.view_of(), a, b)
+    let cs64: [u8; 8] = [
+        (s0 ^ r0).to_u8(),
+        ((s0 ^ r0) >> 8u32).to_u8(),
+        ((s0 ^ r0) >> 16u32).to_u8(),
+        ((s0 ^ r0) >> 24u32).to_u8(),
+        (s1 ^ r1).to_u8(),
+        ((s1 ^ r1) >> 8u32).to_u8(),
+        ((s1 ^ r1) >> 16u32).to_u8(),
+        ((s1 ^ r1) >> 24u32).to_u8(),
+    ]
+    "${std.enc.hex_str_in(cs64, .Upper)}-${std.enc.hex_str_in(digest, .Upper)}"
+}
+
+// --- Edge WebSocket message parsing ---
+
+pub fn split_message(text: str) -> (Vec<(str, str)>, str) {
+    let headers: Vec<(str, str)> = []
+    let body_lines: Vec<str> = []
+    let in_headers = true
+    for raw in std.text.split(text, "\n") {
+        let line = std.text.trim_end(raw)
+        if in_headers {
+            if std.text.trim(line).len() == 0u64 {
+                in_headers = false
+                continue
+            }
+            let colon: Option<u64> = try {
+                .Some(std.text.find(line, ":")?)
+            } catch {
+                std.NotFound {} => .None
+            }
+            match colon {
+                .Some(idx) => headers.push((std.text.trim(line[0u64..idx]), std.text.trim(line[idx + 1u64..]))),
+                .None => (),
+            }
+        } else {
+            body_lines.push(line)
+        }
+    }
+    (headers, std.text.join(body_lines, "\n"))
+}
+
+priv fn header_value(headers: Vec<(str, str)>, name: str) -> str {
+    for (k, v) in headers {
+        if std.text.eq_ignore_ascii_case(k, name) { return v.clone() }
+    }
+    ""
+}
+
+pub fn parse_audio_metadata(body: str, mut out: Vec<WordBoundary>) {
+    let parsed: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(body)?)
+    } catch {
+        std.json.Bad {} => .None
+    }
+    match parsed {
+        .None => (),
+        .Some(root) => {
+            let items = obj_get(root, "Metadata")
+            if items is .List { items } {
+                for entry in items.view_of() {
+                    if obj_str(entry, "Type") != "WordBoundary" { continue }
+                    let data = obj_get(entry, "Data")
+                    let text = obj_str(obj_get(data, "text"), "Text")
+                    if text.len() == 0u64 { continue }
+                    match obj_i64(data, "Offset") {
+                        .Some(offset) => out.push(WordBoundary {
+                            offset,
+                            duration: obj_i64(data, "Duration") ?? 0i64,
+                            text: text.clone(),
+                        }),
+                        .None => (),
+                    }
+                }
+            }
+        },
+    }
+}
+
+priv fn random_hex(n: u64) -> str
+    needs { std.sys.Random } fails { TtsError } {
+    let res: Result<Vec<u8>, std.os.Errno> = try {
+        .Ok(std.sys.Random.bytes(n)?)
+    } catch {
+        err => .Err(err)
+    }
+    match res {
+        .Ok(bytes) => std.enc.hex_str_in(bytes.view_of(), .Lower),
+        .Err(_) => fail TtsError { message: "WebSocket error occurred: RNG unavailable" },
+    }
+}
+
+pub fn is_retryable_connect_error(message: str) -> bool {
+    std.text.contains(message, "429")
+        || std.text.contains(message, "Too Many Requests")
+        || std.text.contains(message, "IO error")
+        || std.text.contains(message, "timed out")
+}
+
+pub fn synthesize_edge(lang: str, text: str, voice: str, rate: f64) -> TtsAudio
+    needs { std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns }
+    fails { TtsError } {
+    synthesize_edge_at(EDGE_SPEECH_URL, http.WsDialConfig { connect_timeout_ms: TTS_CONNECT_TIMEOUT_MS }, lang, text, voice, rate)?
+}
+
+pub fn synthesize_edge_at(url: str, dial_cfg: http.WsDialConfig, lang: str, text: str, voice: str, rate: f64) -> TtsAudio
+    needs { std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns }
+    fails { TtsError } {
+    let user_agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${CHROMIUM_MAJOR_VERSION}.0.0.0 Safari/537.36 Edg/${CHROMIUM_MAJOR_VERSION}.0.0.0"
+    let attempt = 0u8
+    let connect_id: str = ""
+    let ws: http.WsConn = loop {
+        connect_id = random_hex(16u64)?
+        let gec = generate_sec_ms_gec(now_secs())
+        let request_url = "${url}?ConnectionId=${connect_id}&Ocp-Apim-Subscription-Key=${EDGE_API_TOKEN}&Sec-MS-GEC=${gec}&Sec-MS-GEC-Version=2-${CHROMIUM_FULL_VERSION}"
+        let muid = std.text.upper(random_hex(16u64)?)
+        let headers: [(str, str)] = [
+            ("User-Agent", user_agent.clone()),
+            ("Accept-Encoding", "gzip, deflate, br, zstd"),
+            ("Accept-Language", "en-US,en;q=0.9"),
+            ("Pragma", "no-cache"),
+            ("Cache-Control", "no-cache"),
+            ("Origin", "chrome-extension://jdiccldimpdaibmpdkjnbmckianbfold"),
+            ("Cookie", "muid=${muid};"),
+        ]
+        let opened: Result<http.WsConn, http.WsConnError> = try {
+            provide { http.DnsLookup } {
+                .Ok(http.WsConn.connect(request_url, headers, .None, dial_cfg)?)
+            }
+        } catch {
+            err => .Err(err)
+        }
+        match opened {
+            .Ok(c) => break c,
+            .Err(err) => {
+                let msg: str = ""
+                err.show(mut msg)
+                let message = "WebSocket error occurred: ${msg}"
+                attempt += 1u8
+                if attempt < MAX_CONNECT_ATTEMPTS && is_retryable_connect_error(message) {
+                    std.time.sleep(std.time.millis(if attempt == 1u8 { 1000i64 } else { 2000i64 }))
+                    continue
+                }
+                fail TtsError { message }
+            },
+        }
+    }
+    let config_content = "{\"context\":{\"synthesis\":{\"audio\":{\"metadataoptions\":{\"sentenceBoundaryEnabled\":false,\"wordBoundaryEnabled\":true},\"outputFormat\":\"audio-24khz-48kbitrate-mono-mp3\"}}}}"
+    let date_hdr = "Tue Dec 29 2026 00:00:00 GMT+0000 (Coordinated Universal Time)"
+    let config_msg = "Content-Type: application/json; charset=utf-8\r\nPath: speech.config\r\nX-Timestamp: ${date_hdr}\r\n\r\n${config_content}"
+    let ssml = gen_ssml(lang, text, voice, rate)
+    let content_msg = "Content-Type: application/ssml+xml\r\nPath: ssml\r\nX-RequestId: ${connect_id}\r\nX-Timestamp: ${date_hdr}\r\n\r\n${ssml}"
+    let send_dl = http.read_deadline(std.sys.Clock.now(), TTS_SEND_TIMEOUT_MS)
+    let sent: Result<u8, http.WsConnError> = try {
+        ws.send_text(config_msg, send_dl)?
+        ws.send_text(content_msg, send_dl)?
+        .Ok(0u8)
+    } catch {
+        err => .Err(err)
+    }
+    match sent {
+        .Err(err) => {
+            let msg: str = ""
+            err.show(mut msg)
+            ws.abort()
+            fail TtsError { message: "WebSocket error occurred: ${msg}" }
+        },
+        .Ok(_) => (),
+    }
+    let audio: Vec<u8> = []
+    let boundaries: Vec<WordBoundary> = []
+    let ended = false
+    let read_res: Result<u8, TtsError> = try {
+        loop {
+            let dl = http.read_deadline(std.sys.Clock.now(), TTS_READ_TIMEOUT_MS)
+            let ev: Option<http.WsEvent> = try { ws.next_event(dl)? } catch {
+                err => {
+                    let msg: str = ""
+                    err.show(mut msg)
+                    fail TtsError { message: "WebSocket error occurred: ${msg}" }
+                },
+            }
+            match ev {
+                .None => {
+                    ended = true
+                    break
+                },
+                .Some(evt) => {
+                    match evt {
+                        .Opened { .. } => (),
+                        .Closed(_) => {
+                            ended = true
+                            break
+                        },
+                        .Ping(_) => (),
+                        .Pong(_) => (),
+                        .Message(msg) => {
+                            match msg {
+                                .Binary(data) => {
+                                    if data.len() > 2u64 {
+                                        let header_len = ((data[0u8].to_u16() << 8u16) | data[1u8].to_u16()).to_u64()
+                                        if data.len() > header_len + 2u64 {
+                                            for i in (header_len + 2u64)..data.len() {
+                                                std.Vec.push(mut audio, data[i])
+                                            }
+                                        }
+                                    }
+                                },
+                                .Text(t) => {
+                                    let (headers, body) = split_message(t)
+                                    let path = header_value(headers, "Path")
+                                    if path == "audio.metadata" {
+                                        parse_audio_metadata(std.text.trim(body), mut boundaries)
+                                    } else if path == "turn.end" {
+                                        ended = true
+                                        break
+                                    }
+                                },
+                            }
+                        },
+                    }
+                },
+            }
+        }
+        .Ok(0u8)
+    } catch {
+        err => .Err(err)
+    }
+    match read_res {
+        .Err(msg) => {
+            ws.abort()
+            fail msg
+        },
+        .Ok(_) => (),
+    }
+    if ended {
+        ws.close(http.WsClose.normal(), 1_000u64)
+    } else {
+        ws.abort()
+    }
+    if audio.len() == 0u64 {
+        fail TtsError { message: "No audio data received." }
+    }
+    TtsAudio { audio, boundaries }
+}
+
+pub fn handle_tts_voices(cfg: Config, req: http.Request) -> http.Response
+    needs { std.sys.Clock } {
+    match tts_require_auth(req, cfg) {
+        .Err(resp) => return resp,
+        .Ok(_) => (),
+    }
+    let lang = std.text.lower(query_param(req, "lang"))
+    let voices = std.buf.new<std.json.Value>()
+    for group in voice_groups() {
+        if lang.len() == 0u64 || std.text.contains(std.text.lower(group.0), lang) {
+            for id in group.1.view_of() {
+                let obj = std.json.object()
+                obj.push("id", .Str { value: id.clone() })
+                obj.push("name", .Str { value: voice_name(group.0, id) })
+                obj.push("language", .Str { value: group.0.clone() })
+                voices.push(obj.finish())
+            }
+        }
+    }
+    let root = std.json.object()
+    root.push("voices", .List { items: voices })
+    http.Response.json(200u16, root.finish())
+}
+
+pub fn handle_tts_synthesize(cfg: Config, req: http.Request) -> http.Response
+    needs { std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns }
+    fails { ApiError } {
+    match tts_require_auth(req, cfg) {
+        .Err(resp) => return resp,
+        .Ok(_) => (),
+    }
+    let body = parse_body(req)?
+    let text = obj_str(body, "input")
+    let voice = obj_str(body, "voice")
+    if text.len() == 0u64 {
+        return tts_invalid_request("Missing or invalid \"input\" field")
+    }
+    if voice.len() == 0u64 {
+        return tts_invalid_request("Missing or invalid \"voice\" field")
+    }
+    if !is_valid_voice(voice) {
+        return tts_invalid_request("Invalid voice \"${voice}\". Use GET /api/tts/edge to list available voices.")
+    }
+    let lang = resolve_lang(voice, obj_str(body, "lang"))
+    let speed = obj_f64(body, "speed") ?? 1.0
+    let rate = obj_f64(body, "rate") ?? speed_to_rate(speed)
+    let outcome: Result<TtsAudio, TtsError> = try {
+        .Ok(synthesize_edge(lang, text, voice, rate)?)
+    } catch {
+        err => .Err(err)
+    }
+    match outcome {
+        .Ok(audio) => build_audio_response(move audio),
+        .Err(err) => tts_internal_error(err.message),
+    }
+}

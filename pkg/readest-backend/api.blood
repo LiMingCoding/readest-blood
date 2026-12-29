@@ -28,7 +28,7 @@ priv fn open_db_with_retry(path: str) -> bsqlite.Database
 }
 
 pub fn dispatch(mut req: http.Request, cfg: Config) -> http.Response
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { ApiError } {
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Net } fails { ApiError } {
     let db = open_db_with_retry(cfg.db_path)?
     defer bsqlite.Database.close(move db)
     match req.route_id() {
@@ -47,11 +47,13 @@ pub fn dispatch(mut req: http.Request, cfg: Config) -> http.Response
         12u32 => handle_storage_put(cfg, req, pct_decode(req.param(0u64) ?? ""))?,
         13u32 => handle_storage_delete(cfg, req.param(0u64) ?? "")?,
         14u32 => handle_storage_head(cfg, req, pct_decode(req.param(0u64) ?? ""))?,
+        15u32 => handle_tts_voices(cfg, req),
+        16u32 => handle_tts_synthesize(cfg, req)?,
         _ => http.Response.status(501u16),
     }
 }
 
-layer ReadestApi(cfg: Config): http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+layer ReadestApi(cfg: Config): http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Net } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/auth/v1/health", 0u32)?
         b.add(.Post, "/auth/v1/local", 1u32)?
@@ -68,6 +70,8 @@ layer ReadestApi(cfg: Config): http.App needs { std.sys.Fs, std.sys.Clock, std.s
         b.add(.Put, "/storage/v1/object/*key", 12u32)?
         b.add(.Delete, "/storage/v1/object/*key", 13u32)?
         b.add(.Head, "/storage/v1/object/*key", 14u32)?
+        b.add(.Get, "/api/tts/edge", 15u32)?
+        b.add(.Post, "/api/tts/edge", 16u32)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
