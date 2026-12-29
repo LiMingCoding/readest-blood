@@ -1,0 +1,369 @@
+namespace readest_backend
+
+const INBOX_CLAIM_LEASE_SECS: i64 = 900
+
+priv fn rpc_internal() -> ApiError {
+    ApiError.pgrst(500u16, "XX000", "Internal Server Error")
+}
+
+priv fn rpc_param(body: std.json.Value, name: str) -> str {
+    obj_str(body, name)
+}
+
+priv fn exec(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> i64
+    needs { std.sys.Fs, std.sys.Clock } fails { ApiError } {
+    try {
+        exec_sql(mut db, sql, params)?
+    } catch {
+        _ => fail rpc_internal()
+    }
+}
+
+priv fn query(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Clock } fails { ApiError } {
+    try {
+        query_json(mut db, sql, params)?
+    } catch {
+        _ => fail rpc_internal()
+    }
+}
+
+priv fn returning(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Clock } fails { ApiError } {
+    try {
+        rows_to_json(db.returning_params(sql, params)?)
+    } catch {
+        _ => fail rpc_internal()
+    }
+}
+
+priv fn json_or_null(text: str) -> std.json.Value {
+    if text.len() == 0u64 { return .Null }
+    try {
+        std.json.Value.parse(text)?
+    } catch {
+        _ => .Null
+    }
+}
+
+priv fn object_find(keys: buf<str>, key: str) -> Option<u64> {
+    let i = 0u64
+    loop {
+        if i >= keys.len() { return .None }
+        if keys.get(i) == key { return .Some(i) }
+        i = i + 1u64
+    }
+}
+
+priv fn field_t(env: std.json.Value) -> str {
+    if env is .Object { .. } { obj_str(env, "t") } else { "" }
+}
+
+priv fn field_s(env: std.json.Value) -> str {
+    if env is .Object { .. } { obj_str(env, "s") } else { "" }
+}
+
+priv fn merge_fields(mut lkeys: buf<str>, mut lvals: buf<std.json.Value>, remote: std.json.Value) {
+    if remote is .Object { keys, values } {
+        let i = 0u64
+        loop {
+            if i >= keys.len() || i >= values.len() { break }
+            let key = keys.get(i)
+            let renv = values.get(i)
+            let at = object_find(lkeys, key)
+            if at is .None {
+                std.buf.push(mut lkeys, key.clone())
+                std.buf.push(mut lvals, renv.clone())
+            } else {
+                let idx = at ?? 0u64
+                let lenv = lvals.get(idx)
+                let lt = field_t(lenv)
+                let rt = field_t(renv)
+                if rt > lt || (rt == lt && field_s(renv) > field_s(lenv)) {
+                    std.buf.set(mut lvals, idx, renv.clone())
+                }
+            }
+            i = i + 1u64
+        }
+    }
+}
+
+priv fn hlc_max(a: str, b: str) -> std.json.Value {
+    if a.len() == 0u64 {
+        if b.len() == 0u64 { return .Null }
+        return .Str { value: b.clone() }
+    }
+    if b.len() == 0u64 { return .Str { value: a.clone() } }
+    .Str { value: if a >= b { a.clone() } else { b.clone() } }
+}
+
+priv fn compute_updated_at(fields: std.json.Value, deleted_at: str) -> str {
+    let result = if deleted_at.len() > 0u64 { deleted_at.clone() } else { "0000000000000-00000000-" }
+    if fields is .Object { values, .. } {
+        let i = 0u64
+        loop {
+            if i >= values.len() { break }
+            let t = field_t(values.get(i))
+            if t > result { result = t }
+            i = i + 1u64
+        }
+    }
+    result.clone()
+}
+
+priv fn replica_keys_list(mut db: bsqlite.Database, uid: str) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Clock } fails { ApiError } {
+    let rows = query(mut db, "SELECT salt_id, alg, salt, created_at FROM replica_keys WHERE user_id = ? ORDER BY created_at ASC", [.Text(std.bytes.of_str(uid))])?
+    match rows {
+        .List { items } => {
+            let out = std.buf.new<std.json.Value>()
+            for row in items.view_of() {
+                let obj = std.json.object()
+                obj.push("salt_id", obj_get(row, "salt_id"))
+                obj.push("alg", obj_get(row, "alg"))
+                obj.push("salt_b64", obj_get(row, "salt"))
+                obj.push("created_at", obj_get(row, "created_at"))
+                out.push(obj.finish())
+            }
+            .List { items: out }
+        },
+        _ => .List { items: std.buf.new<std.json.Value>() },
+    }
+}
+
+priv fn replica_keys_create(mut db: bsqlite.Database, uid: str, body: std.json.Value) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ApiError } {
+    let alg = obj_str(body, "p_alg")
+    if alg != "pbkdf2-600k-sha256" {
+        fail ApiError.pgrst(422u16, "22023", "Unsupported alg")
+    }
+    let salt_id = try {
+        std.Uuid.v4()?.text()
+    } catch {
+        _ => fail rpc_internal()
+    }
+    let salt_bytes = try {
+        std.sys.Random.bytes(32u64)?
+    } catch {
+        _ => fail rpc_internal()
+    }
+    let salt = std.enc.base64_str(salt_bytes.view_of(), .Standard)
+    let created = now_iso()
+    let _ = exec(mut db,
+        "INSERT INTO replica_keys (user_id, salt_id, alg, salt, created_at) VALUES (?, ?, ?, ?, ?)",
+        [
+            .Text(std.bytes.of_str(uid)),
+            .Text(std.bytes.of_str(salt_id.clone())),
+            .Text(std.bytes.of_str(alg.clone())),
+            .Text(std.bytes.of_str(salt.clone())),
+            .Text(std.bytes.of_str(created.clone())),
+        ],
+    )?
+    let obj = std.json.object()
+    obj.push("salt_id", .Str { value: salt_id })
+    obj.push("alg", .Str { value: alg })
+    obj.push("salt_b64", .Str { value: salt })
+    obj.push("created_at", .Str { value: created })
+    obj.finish()
+}
+
+priv fn upsert_stat_pages(mut db: bsqlite.Database, uid: str, body: std.json.Value) -> i64
+    needs { std.sys.Fs, std.sys.Clock } fails { ApiError } {
+    let rows = obj_get(body, "p_rows")
+    if !(rows is .List { .. }) {
+        fail ApiError.pgrst(400u16, "PGRST102", "p_rows must be an array")
+    }
+    let now = now_iso()
+    let count = 0i64
+    if rows is .List { items } {
+        for row in items.view_of() {
+            let book_hash = obj_str(row, "book_hash")
+            let page = obj_i64(row, "page") ?? 0
+            let start_time = obj_i64(row, "start_time") ?? 0
+            let duration = obj_i64(row, "duration") ?? 0
+            let total_pages = obj_i64(row, "total_pages") ?? 0
+            let ext = obj_get(row, "ext")
+            let ext_val: bsqlite.OwnedVal = if ext is .Null { .Null } else { .Text(std.bytes.of_str(std.json.Value.encode(ext))) }
+            let del = obj_get(row, "deleted_at")
+            let del_val: bsqlite.OwnedVal = if del is .Str { value } { .Text(std.bytes.of_str(value)) } else { .Null }
+            let affected = exec(mut db,
+                "INSERT INTO stat_pages (user_id, book_hash, page, start_time, duration, total_pages, ext, updated_at, deleted_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (user_id, book_hash, page, start_time) DO UPDATE SET duration = excluded.duration, total_pages = excluded.total_pages, ext = excluded.ext, updated_at = excluded.updated_at, deleted_at = excluded.deleted_at WHERE excluded.duration > stat_pages.duration",
+                [.Text(std.bytes.of_str(uid)), .Text(std.bytes.of_str(book_hash)), .Int(page), .Int(start_time), .Int(duration), .Int(total_pages), ext_val, .Text(std.bytes.of_str(now.clone())), del_val],
+            )?
+            count = count + affected
+        }
+    }
+    count
+}
+
+priv fn crdt_merge_replica(mut db: bsqlite.Database, uid: str, body: std.json.Value) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Clock } fails { ApiError } {
+    let p_user_id = obj_str(body, "p_user_id")
+    if p_user_id != uid {
+        fail ApiError.auth(403u16, "not_authorized", "user_id does not match authenticated user")
+    }
+    let p_kind = obj_str(body, "p_kind")
+    let p_replica_id = obj_str(body, "p_replica_id")
+    let p_fields = obj_get(body, "p_fields_jsonb")
+    let p_manifest = obj_get(body, "p_manifest_jsonb")
+    let p_deleted = obj_str(body, "p_deleted_at_ts")
+    let p_reinc = obj_str(body, "p_reincarnation")
+    let p_updated = obj_str(body, "p_updated_at_ts")
+    let p_schema = obj_i64(body, "p_schema_version") ?? 0
+
+    let rows = query(mut db,
+        "SELECT fields_jsonb, manifest_jsonb, deleted_at_ts, reincarnation, updated_at_ts, schema_version FROM replicas WHERE user_id = ? AND kind = ? AND replica_id = ?",
+        [.Text(std.bytes.of_str(uid)), .Text(std.bytes.of_str(p_kind)), .Text(std.bytes.of_str(p_replica_id))],
+    )?
+    let local: std.json.Value = if rows is .List { items } && items.len() > 0u64 { items[0].clone() } else { .Null }
+    let local_fields_text = obj_str(local, "fields_jsonb")
+    let local_fields = json_or_null(local_fields_text)
+    let local_deleted = obj_str(local, "deleted_at_ts")
+    let local_reinc = obj_str(local, "reincarnation")
+    let local_updated = obj_str(local, "updated_at_ts")
+    let local_schema = obj_i64(local, "schema_version") ?? 0
+    let local_manifest = json_or_null(obj_str(local, "manifest_jsonb"))
+
+    let merged_fields: std.json.Value = if local_fields is .Object { keys, values } {
+        merge_fields(mut keys, mut values, p_fields)
+        .Object { keys, values }
+    } else if p_fields is .Object { .. } {
+        p_fields
+    } else {
+        std.json.object().finish()
+    }
+    let deleted_val = hlc_max(local_deleted, p_deleted)
+    let reinc = if local_reinc == p_reinc { local_reinc } else if p_updated > local_updated { p_reinc } else { local_reinc }
+    let manifest_val = if p_updated > local_updated { p_manifest } else { local_manifest }
+    let now = now_iso()
+    let schema = if local_schema >= p_schema { local_schema } else { p_schema }
+    let del_str = if deleted_val is .Str { value } { value } else { "" }
+    let updated = compute_updated_at(merged_fields, del_str)
+    let deleted_param: bsqlite.OwnedVal = if deleted_val is .Str { value } { .Text(std.bytes.of_str(value)) } else { .Null }
+    let manifest_param: bsqlite.OwnedVal = if manifest_val is .Null { .Null } else { .Text(std.bytes.of_str(std.json.Value.encode(manifest_val))) }
+    let fields_param: bsqlite.OwnedVal = .Text(std.bytes.of_str(std.json.Value.encode(merged_fields)))
+    let reinc_param: bsqlite.OwnedVal = if reinc.len() > 0u64 { .Text(std.bytes.of_str(reinc)) } else { .Null }
+    let _ = exec(mut db,
+        "INSERT INTO replicas (user_id, kind, replica_id, fields_jsonb, manifest_jsonb, deleted_at_ts, reincarnation, updated_at_ts, schema_version, created_at, modified_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (user_id, kind, replica_id) DO UPDATE SET fields_jsonb = excluded.fields_jsonb, manifest_jsonb = excluded.manifest_jsonb, deleted_at_ts = excluded.deleted_at_ts, reincarnation = excluded.reincarnation, updated_at_ts = excluded.updated_at_ts, schema_version = excluded.schema_version, modified_at = excluded.modified_at",
+        [
+            .Text(std.bytes.of_str(uid)),
+            .Text(std.bytes.of_str(p_kind)),
+            .Text(std.bytes.of_str(p_replica_id)),
+            fields_param,
+            manifest_param,
+            deleted_param,
+            reinc_param,
+            .Text(std.bytes.of_str(updated.clone())),
+            .Int(schema),
+            .Text(std.bytes.of_str(now.clone())),
+            .Text(std.bytes.of_str(now)),
+        ],
+    )?
+    let obj = std.json.object()
+    obj.push("user_id", .Str { value: uid.clone() })
+    obj.push("kind", .Str { value: p_kind })
+    obj.push("replica_id", .Str { value: p_replica_id })
+    obj.push("fields_jsonb", merged_fields)
+    obj.push("manifest_jsonb", manifest_val)
+    obj.push("deleted_at_ts", deleted_val)
+    obj.push("reincarnation", .Str { value: reinc })
+    obj.push("updated_at_ts", .Str { value: updated })
+    obj.push("schema_version", std.json.Value.from_i64(schema))
+    obj.finish()
+}
+
+priv fn claim_inbox_item(mut db: bsqlite.Database, uid: str, body: std.json.Value) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Clock } fails { ApiError } {
+    let device = rpc_param(body, "p_device")
+    if device.len() == 0u64 {
+        fail ApiError.pgrst(400u16, "PGRST102", "p_device is required")
+    }
+    let now = now_iso()
+    let expiry_ns = std.sys.Clock.wall().ns - (INBOX_CLAIM_LEASE_SECS * 1_000_000_000)
+    let lease_expiry = std.time.format_rfc3339(std.time.Timestamp { ns: expiry_ns })
+    let rows = returning(mut db,
+        "UPDATE send_inbox SET status = 'claimed', claimed_by = ?, claimed_at = ?, updated_at = ? WHERE id = (SELECT id FROM send_inbox WHERE user_id = ? AND (status = 'pending' OR (status = 'claimed' AND claimed_at < ?)) ORDER BY created_at ASC LIMIT 1) RETURNING id, user_id, kind, source, payload_key, url, filename, subject_tag, byte_size, status, claimed_by, claimed_at, attempts, error, created_at, updated_at",
+        [
+            .Text(std.bytes.of_str(device)),
+            .Text(std.bytes.of_str(now.clone())),
+            .Text(std.bytes.of_str(now.clone())),
+            .Text(std.bytes.of_str(uid)),
+            .Text(std.bytes.of_str(lease_expiry)),
+        ],
+    )?
+    if rows is .List { items } && items.len() > 0u64 { items[0].clone() } else { .Null }
+}
+
+priv fn inbox_bool(mut db: bsqlite.Database, uid: str, body: std.json.Value, mode: u8) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Clock } fails { ApiError } {
+    let id = rpc_param(body, "p_id")
+    let device = rpc_param(body, "p_device")
+    let now = now_iso()
+    let sql = if mode == 1u8 {
+        "UPDATE send_inbox SET claimed_at = ?, updated_at = ? WHERE id = ? AND user_id = ? AND status = 'claimed' AND claimed_by = ?"
+    } else if mode == 2u8 {
+        "UPDATE send_inbox SET status = 'done', error = NULL, updated_at = ? WHERE id = ? AND user_id = ? AND status = 'claimed' AND claimed_by = ?"
+    } else {
+        "UPDATE send_inbox SET attempts = attempts + 1, status = CASE WHEN attempts + 1 >= 3 THEN 'failed' ELSE 'pending' END, error = ?, claimed_by = NULL, claimed_at = NULL, updated_at = ? WHERE id = ? AND user_id = ? AND status = 'claimed' AND claimed_by = ?"
+    }
+    let params: [bsqlite.OwnedVal] = if mode == 3u8 {
+        [.Text(std.bytes.of_str(rpc_param(body, "p_error"))), .Text(std.bytes.of_str(now)), .Text(std.bytes.of_str(id)), .Text(std.bytes.of_str(uid)), .Text(std.bytes.of_str(device))]
+    } else if mode == 2u8 {
+        [.Text(std.bytes.of_str(now)), .Text(std.bytes.of_str(id)), .Text(std.bytes.of_str(uid)), .Text(std.bytes.of_str(device))]
+    } else {
+        [.Text(std.bytes.of_str(now)), .Text(std.bytes.of_str(now)), .Text(std.bytes.of_str(id)), .Text(std.bytes.of_str(uid)), .Text(std.bytes.of_str(device))]
+    }
+    let n = exec(mut db, sql, params)?
+    .Bool { value: n > 0i64 }
+}
+
+pub fn handle_rpc(mut db: bsqlite.Database, cfg: Config, req: http.Request, fname: str) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ApiError } {
+    let ctx = auth_ctx(req, cfg)?
+    let body = parse_body(req)?
+    if fname == "increment_book_share_download" {
+        match ctx {
+            .Anon => fail ApiError.auth(401u16, "not_authenticated", "Not authenticated"),
+            _ => (),
+        }
+        let hash = obj_str(body, "p_token_hash")
+        let p_now = obj_str(body, "p_now")
+        let _ = exec(mut db,
+            "UPDATE book_shares SET download_count = download_count + 1 WHERE token_hash = ? AND revoked_at IS NULL AND expires_at > ?",
+            [.Text(std.bytes.of_str(hash)), .Text(std.bytes.of_str(p_now))],
+        )?
+        return http.Response.empty(204u16)
+    }
+    if fname == "upsert_stat_pages_as" {
+        let target = match ctx {
+            .User(u) => u,
+            .Admin => obj_str(body, "p_user"),
+            .Anon => fail ApiError.auth(401u16, "not_authenticated", "Not authenticated"),
+        }
+        let n = upsert_stat_pages(mut db, target, body)?
+        return http.Response.json(200u16, std.json.Value.from_i64(n))
+    }
+    let uid = match ctx {
+        .User(u) => u,
+        .Admin => fail ApiError.auth(403u16, "not_authorized", "service role cannot impersonate a user for RPCs"),
+        .Anon => fail ApiError.auth(401u16, "not_authenticated", "Not authenticated"),
+    }
+    match fname {
+        "replica_keys_list" => http.Response.json(200u16, replica_keys_list(mut db, uid)?),
+        "replica_keys_create" => http.Response.json(200u16, replica_keys_create(mut db, uid, body)?),
+        "replica_keys_forget" => {
+            let _ = exec(mut db, "DELETE FROM replica_keys WHERE user_id = ?", [.Text(std.bytes.of_str(uid))])?
+            http.Response.empty(204u16)
+        },
+        "upsert_stat_pages" => {
+            let n = upsert_stat_pages(mut db, uid, body)?
+            http.Response.json(200u16, std.json.Value.from_i64(n))
+        },
+        "crdt_merge_replica" => http.Response.json(200u16, crdt_merge_replica(mut db, uid, body)?),
+        "claim_inbox_item" => http.Response.json(200u16, claim_inbox_item(mut db, uid, body)?),
+        "renew_inbox_claim" => http.Response.json(200u16, inbox_bool(mut db, uid, body, 1u8)?),
+        "complete_inbox_item" => http.Response.json(200u16, inbox_bool(mut db, uid, body, 2u8)?),
+        "fail_inbox_item" => http.Response.json(200u16, inbox_bool(mut db, uid, body, 3u8)?),
+        other => fail ApiError.pgrst(404u16, "PGRST202", "Could not find the function public.${other} in the schema cache"),
+    }
+}

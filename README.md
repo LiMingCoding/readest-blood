@@ -1,0 +1,59 @@
+# readest-blood
+
+用 [Blood](https://github.com/anomalyco/blood) 重写的 Readest 自托管后端，独立仓库演进，不侵入上游 `readest-rs`。
+
+核心 API 契约对照 `readest-rs/apps/readest-server` 实现，浏览器 / Tauri 客户端无需改动即可对接。
+
+## 目录结构
+
+- `workspace.blood`：Blood 工作区根
+- `pkg/readest-backend/`：业务实现（配置、migrations、认证、PostgREST CRUD、RPC、对象存储）
+- `pkg/http`、`pkg/bsqlite`、`pkg/jwt`、`pkg/html`、`pkg/schedule`、`pkg/tls`、`pkg/verify`：vendor 自 Blood v0.0.25 上游官方包，随仓库一起版本化，避免依赖外部拉取
+
+## 已实现接口
+
+| 前缀 | 内容 |
+|---|---|
+| `/auth/v1` | `health`、`local`、`signup`、`token`、`user`、`logout`；Argon2id PHC + HS256 JWT |
+| `/rest/v1/{table}` | PostgREST 风格 CRUD：`select`、过滤、`or/and`、`order`、`limit`、`offset`、`Range`、`Prefer`、`Accept: application/vnd.pgrst.object+json`、upsert、用户隔离 |
+| `/rest/v1/rpc/{fn}` | `replica_keys_list/create/forget`、`upsert_stat_pages`、`upsert_stat_pages_as`、`crdt_merge_replica`、`claim/renew/complete/fail_inbox_item`、`increment_book_share_download` |
+| `/storage/v1/object/*key` | GET/PUT/DELETE/HEAD；ETag、`If-None-Match`、`Range`、整对象原子写入、`Content-Range` 分片续传、路径穿越防护 |
+
+尚未迁移：`/api/tts`（语音合成代理）。
+
+## 构建与测试
+
+需要 Blood v0.0.25 工具链。
+
+```bash
+blood check
+blood test pkg/readest-backend/
+cd pkg/readest-backend && blood build --release
+```
+
+当前测试：16/16 通过。
+
+## 运行
+
+```bash
+cd pkg/readest-backend
+JWT_SECRET=your-32-byte-secret \
+READEST_PORT=54321 \
+READEST_DB_PATH=./data/readest.db \
+READEST_STORAGE_PATH=./data/storage \
+./readest_backend
+```
+
+环境变量：
+
+| 变量 | 默认值 | 说明 |
+|---|---|---|
+| `JWT_SECRET` | 必填 | 不能为空，也不能是 `readest-dev-secret-change-me` |
+| `READEST_PORT` | `54321` | 监听端口 |
+| `READEST_BIND` | `0.0.0.0` | 监听地址 |
+| `READEST_DB_PATH` | `./data/readest.db` | SQLite 路径 |
+| `READEST_STORAGE_PATH` | `./data/storage` | 对象存储根目录 |
+| `SINGLE_USER` | `false` | 为 `true` 时启用 `/auth/v1/local` |
+| `ALLOWED_ORIGINS` | 空 | 逗号分隔的 CORS 允许来源 |
+| `ACCESS_TOKEN_TTL` | `3600` | access token 有效期（秒） |
+| `REFRESH_TOKEN_TTL` | `2592000` | refresh token 有效期（秒） |

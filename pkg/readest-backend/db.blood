@@ -1,0 +1,159 @@
+namespace readest_backend
+
+pub fn now_iso() -> str needs { std.sys.Clock } {
+    let full = std.time.format_rfc3339(std.sys.Clock.wall())
+    let dot: Option<u64> = try {
+        .Some(full.find(".")?)
+    } catch {
+        std.NotFound {} => .None
+    }
+    if dot is .Some(i) {
+        let frac_end = i + 4u64
+        if frac_end <= full.len() {
+            return "${full[0u64..frac_end]}Z"
+        }
+    }
+    full
+}
+
+pub fn now_secs() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000_000
+}
+
+pub fn open_db(path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    db.set_clock_wall_ns(std.sys.Clock.wall().ns)
+    db
+}
+
+pub fn val_to_json(v: bsqlite.OwnedVal) -> std.json.Value {
+    match v {
+        .Null => .Null
+        .Int(n) => .Number { value: std.json.Number { text: std.text.show(n) } }
+        .Real(x) => .Number { value: std.json.Number { text: std.text.show(x) } }
+        .Text(bytes) | .Blob(bytes) => .Str { value: std.bytes.to_str(bytes) ?? "" }
+    }
+}
+
+pub fn json_to_val(v: std.json.Value) -> bsqlite.OwnedVal {
+    match v {
+        .Null => .Null
+        .Bool { value } => if value { .Int(1) } else { .Int(0) },
+        .Number { value } => {
+            let text = value.text
+            if text.contains(".") || text.contains("e") || text.contains("E") {
+                let x = try {
+                    std.num.parse_f64(text)?
+                } catch {
+                    _ => 0.0
+                }
+                .Real(x)
+            } else {
+                let n = try {
+                    std.num.parse_i64(text)?
+                } catch {
+                    _ => 0
+                }
+                .Int(n)
+            }
+        },
+        .Str { value } => .Text(std.bytes.of_str(value)),
+        .List { .. } | .Object { .. } => .Text(std.bytes.of_str(std.json.Value.encode(v)))
+    }
+}
+
+pub fn rows_to_json(rs: bsqlite.RowSet) -> std.json.Value {
+    let cols: Vec<str> = []
+    for col in rs.columns {
+        cols.push(col.name.clone())
+    }
+    let out = std.buf.new<std.json.Value>()
+    for row in rs.rows {
+        let obj = std.json.object()
+        let n = std.num.min<u64>(row.vals.len(), cols.len())
+        for i in 0..n {
+            obj.push(cols[i].clone(), val_to_json(row.vals[i]))
+        }
+        out.push(obj.finish())
+    }
+    .List { items: out }
+}
+
+pub fn query_json(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error }
+{
+    let rs = db.query_params(sql, params)?
+    rows_to_json(rs)
+}
+
+pub fn exec_sql(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> i64
+    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error }
+{
+    db.exec_params(sql, params)?
+}
+
+pub fn obj_get(v: std.json.Value, key: str) -> std.json.Value {
+    try {
+        v.get(key)?
+    } catch {
+        NotFound {} => .Null
+    }
+}
+
+pub fn obj_str(v: std.json.Value, key: str) -> str {
+    let f = obj_get(v, key)
+    if f is .Str { value } { value } else { "" }
+}
+
+pub fn pct_decode(s: str) -> str {
+    let out: str = ""
+    std.enc.push_percent_decode_lossy(mut out, s)
+    out
+}
+
+pub fn query_param(req: http.Request, name: str) -> str {
+    let raw = std.bytes.to_str(req.query()) ?? ""
+    let pairs = std.text.split(raw, "&")
+    for pair in pairs {
+        let kv = std.text.split(pair, "=")
+        if kv.len() >= 2u64 && kv[0] == name {
+            return pct_decode(kv[1])
+        }
+    }
+    ""
+}
+
+pub fn query_has(req: http.Request, name: str) -> bool {
+    let raw = std.bytes.to_str(req.query()) ?? ""
+    let pairs = std.text.split(raw, "&")
+    for pair in pairs {
+        let kv = std.text.split(pair, "=")
+        if kv.len() >= 1u64 && kv[0] == name {
+            return true
+        }
+    }
+    false
+}
+
+pub fn parse_body(req: http.Request) -> Result<std.json.Value, ApiError> {
+    try {
+        .Ok(req.json<std.json.Value>()?)
+    } catch {
+        _ => .Err(ApiError.pgrst(400u16, "PGRST102", "invalid json"))
+    }
+}
+
+pub fn obj_i64(v: std.json.Value, key: str) -> Option<i64> {
+    let f = obj_get(v, key)
+    if f is .Number { value } {
+        let text = value.text
+        let n = try {
+            .Some(std.num.parse_i64(text)?)
+        } catch {
+            _ => .None
+        }
+        n
+    } else {
+        .None
+    }
+}

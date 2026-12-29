@@ -1,0 +1,146 @@
+namespace readest_backend
+
+priv fn st_cfg(dir: str) -> Config {
+    Config {
+        bind_addr: "0.0.0.0",
+        port: 54321u16,
+        db_path: "/tmp/readest-blood-storage.db",
+        storage_path: dir.clone(),
+        jwt_secret: "test-secret-for-blood-backend-32bytes",
+        access_token_ttl_secs: 3600,
+        refresh_token_ttl_secs: 2592000,
+        single_user: false,
+        allowed_origins: "",
+    }
+}
+
+priv fn st_dir(name: str) -> str {
+    "/tmp/readest-blood-st-${name}"
+}
+
+priv fn st_reset(dir: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove_tree(dir)? } catch { _ => () }
+    let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { _ => () }
+}
+
+priv fn st_body(res: http.Response) -> str {
+    match res.body {
+        .Text(t) => t.clone(),
+        .Bytes(v) => std.bytes.to_str(v.view_of()) ?? "",
+        _ => "",
+    }
+}
+
+test "storage put get head etag range delete" {
+    let dir = st_dir("basic")
+    provide { std.sys.Host, ReadestApi(st_cfg(dir)) } {
+        st_reset(dir)
+        let key = "/storage/v1/object/user1/Readest/Books/hello.txt"
+        let put = http.call(.Put, key, "", "0123456789")
+        assert put.status == 200u16
+        let got = http.call(.Get, key)
+        assert got.status == 200u16
+        assert st_body(got) == "0123456789"
+        assert got.content_type == "text/plain; charset=utf-8"
+        assert got.headers.contains("Accept-Ranges: bytes")
+        assert got.headers.contains("ETag: \"a-")
+        let head = http.call(.Head, key)
+        assert head.status == 200u16
+        assert head.headers.contains("Accept-Ranges: bytes")
+        assert head.body.len() == 10u64
+        let not_mod = http.call(.Get, key, "If-None-Match: *")
+        assert not_mod.status == 304u16
+        let head_not_mod = http.call(.Head, key, "If-None-Match: *")
+        assert head_not_mod.status == 304u16
+        let range = http.call(.Get, key, "Range: bytes=2-5")
+        assert range.status == 206u16
+        assert st_body(range) == "2345"
+        assert range.headers.contains("Content-Range: bytes 2-5/10")
+        let suffix = http.call(.Get, key, "Range: bytes=-3")
+        assert suffix.status == 206u16
+        assert st_body(suffix) == "789"
+        let bad_range = http.call(.Get, key, "Range: bytes=50-60")
+        assert bad_range.status == 416u16
+        assert bad_range.headers.contains("Content-Range: bytes */10")
+        let del = http.call(.Delete, key)
+        assert del.status == 204u16
+        let del_again = http.call(.Delete, key)
+        assert del_again.status == 204u16
+        let missing = http.call(.Get, key)
+        assert missing.status == 404u16
+        let head_missing = http.call(.Head, key)
+        assert head_missing.status == 404u16
+    }
+}
+
+test "storage chunked upload resumes and finalizes" {
+    let dir = st_dir("chunk")
+    provide { std.sys.Host, ReadestApi(st_cfg(dir)) } {
+        st_reset(dir)
+        let key = "/storage/v1/object/user1/Readest/Books/chunk.epub"
+        let c1 = http.call(.Put, key, "Content-Range: bytes 0-4/10", "hello")
+        assert c1.status == 200u16
+        let partial = http.call(.Get, key)
+        assert partial.status == 404u16
+        let c2 = http.call(.Put, key, "Content-Range: bytes 5-9/10", "world")
+        assert c2.status == 200u16
+        let got = http.call(.Get, key)
+        assert got.status == 200u16
+        assert st_body(got) == "helloworld"
+        assert got.content_type == "application/epub+zip"
+        let bad = http.call(.Put, key, "Content-Range: bytes 0-10/10", "01234567890")
+        assert bad.status == 400u16
+        let len_bad = http.call(.Put, key, "Content-Range: bytes 0-2/10", "x")
+        assert len_bad.status == 400u16
+    }
+}
+
+test "storage rejects traversal and bad content range" {
+    let dir = st_dir("guard")
+    provide { std.sys.Host, ReadestApi(st_cfg(dir)) } {
+        st_reset(dir)
+        let r1 = http.call(.Get, "/storage/v1/object/%2E%2E/evil")
+        assert r1.status == 404u16
+        let r2 = http.call(.Put, "/storage/v1/object/a/%2E%2E/b", "", "x")
+        assert r2.status == 404u16
+        let cfg = st_cfg(dir)
+        let bad1: Result<str, ApiError> = try { .Ok(resolve_storage_key(cfg, "../evil")?) } catch { err => .Err(err) }
+        match bad1 {
+            .Err(.PgRst { status: 400u16, .. }) => (),
+            _ => assert false,
+        }
+        let bad2: Result<str, ApiError> = try { .Ok(resolve_storage_key(cfg, "a/../b")?) } catch { err => .Err(err) }
+        match bad2 {
+            .Err(.PgRst { status: 400u16, .. }) => (),
+            _ => assert false,
+        }
+        let bad3: Result<str, ApiError> = try { .Ok(resolve_storage_key(cfg, "a\\b")?) } catch { err => .Err(err) }
+        match bad3 {
+            .Err(.PgRst { status: 400u16, .. }) => (),
+            _ => assert false,
+        }
+        let ok = resolve_storage_key(cfg, "user1/Books/a.epub")?
+        assert ok == "/tmp/readest-blood-st-guard/user1/Books/a.epub"
+        let r5 = http.call(.Put, "/storage/v1/object/ok.txt", "Content-Range: bytes 5-4/10", "x")
+        assert r5.status == 400u16
+    }
+}
+
+test "storage content type mapping and stale part cleanup" {
+    assert content_type_for("a/b.PNG") == "image/png"
+    assert content_type_for("a/b.epub") == "application/epub+zip"
+    assert content_type_for("a/b.json") == "application/json"
+    assert content_type_for("no-extension") == "application/octet-stream"
+    let dir = st_dir("cleanup")
+    provide { std.sys.Host } {
+        st_reset(dir)
+        let _ = std.sys.Fs.write("${dir}/.stale.part", std.bytes.of_str("x"))?
+        let _ = std.sys.Fs.write("${dir}/fresh.part", std.bytes.of_str("y"))?
+        let _ = std.sys.Fs.write("${dir}/book.epub", std.bytes.of_str("z"))?
+        let removed = cleanup_stale_parts(dir, 0u64)?
+        assert removed == 1u64
+        assert !(std.sys.Fs.exists("${dir}/.stale.part")?)
+        assert std.sys.Fs.exists("${dir}/fresh.part")?
+        assert std.sys.Fs.exists("${dir}/book.epub")?
+    }
+}

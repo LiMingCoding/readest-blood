@@ -1,0 +1,186 @@
+namespace readest_backend
+
+@derive(Eq, Show)
+pub enum ColType {
+    Text
+    Int
+    Bool
+    BigInt
+    Json
+    Timestamp
+}
+
+@derive(Eq, Show)
+pub enum DefaultKind {
+    Uuid
+    Now
+    SyncedAt
+}
+
+pub struct ColDef {
+    pub name: str
+    pub kind: ColType
+}
+
+pub struct TableDef {
+    pub name: str
+    pub user_scoped: bool
+    pub pk: Vec<str>
+    pub columns: Vec<ColDef>
+    pub defaults: Vec<(str, DefaultKind)>
+}
+
+priv fn parse_col_type(s: str) -> ColType {
+    match s {
+        "Text" => .Text,
+        "Int" => .Int,
+        "Bool" => .Bool,
+        "BigInt" => .BigInt,
+        "Json" => .Json,
+        "Timestamp" => .Timestamp,
+        _ => .Text,
+    }
+}
+
+priv fn parse_cols(spec: str) -> Vec<ColDef> {
+    let out: Vec<ColDef> = []
+    for part in std.text.split(spec, " ") {
+        let kv = std.text.split(part, ":")
+        if kv.len() == 2u64 {
+            out.push(ColDef { name: kv[0].clone(), kind: parse_col_type(kv[1]) })
+        }
+    }
+    out
+}
+
+pub fn table_defs() -> Vec<TableDef> {
+    [
+        TableDef {
+            name: "books",
+            user_scoped: true,
+            pk: ["user_id", "book_hash"],
+            columns: parse_cols("user_id:Text book_hash:Text meta_hash:Text format:Text title:Text source_title:Text original_filename:Text author:Text tags:Json created_at:Timestamp updated_at:Timestamp deleted_at:Timestamp uploaded_at:Timestamp synced_at:Timestamp progress:Json reading_status:Text reading_status_updated_at:Timestamp cover_hash:Text cover_updated_at:Timestamp metadata_updated_at:Timestamp group_id:Text group_name:Text group_updated_at:Timestamp page_count:Int metadata:Json"),
+            defaults: [("created_at", .Now), ("updated_at", .Now), ("synced_at", .SyncedAt)],
+        },
+        TableDef {
+            name: "book_configs",
+            user_scoped: true,
+            pk: ["user_id", "book_hash"],
+            columns: parse_cols("user_id:Text book_hash:Text meta_hash:Text location:Text xpointer:Text progress:Json rsvp_position:Text search_config:Json view_settings:Json tts_packs:Json created_at:Timestamp updated_at:Timestamp deleted_at:Timestamp"),
+            defaults: [("created_at", .Now), ("updated_at", .Now)],
+        },
+        TableDef {
+            name: "book_notes",
+            user_scoped: true,
+            pk: ["user_id", "book_hash", "id"],
+            columns: parse_cols("user_id:Text book_hash:Text meta_hash:Text id:Text type:Text cfi:Text xpointer0:Text xpointer1:Text text:Text style:Text color:Text note:Text page:Int global:Bool ink:Json crosspoint:Json created_at:Timestamp updated_at:Timestamp deleted_at:Timestamp"),
+            defaults: [("created_at", .Now), ("updated_at", .Now)],
+        },
+        TableDef {
+            name: "files",
+            user_scoped: true,
+            pk: ["id"],
+            columns: parse_cols("id:Text user_id:Text book_hash:Text file_key:Text file_size:BigInt replica_kind:Text replica_id:Text created_at:Timestamp updated_at:Timestamp deleted_at:Timestamp"),
+            defaults: [("id", .Uuid), ("created_at", .Now), ("updated_at", .Now)],
+        },
+        TableDef {
+            name: "replicas",
+            user_scoped: true,
+            pk: ["user_id", "kind", "replica_id"],
+            columns: parse_cols("user_id:Text kind:Text replica_id:Text fields_jsonb:Json manifest_jsonb:Json deleted_at_ts:Text reincarnation:Text updated_at_ts:Text schema_version:Int created_at:Timestamp modified_at:Timestamp"),
+            defaults: [("created_at", .Now), ("modified_at", .Now)],
+        },
+        TableDef {
+            name: "replica_keys",
+            user_scoped: true,
+            pk: ["user_id", "salt_id"],
+            columns: parse_cols("user_id:Text salt_id:Text alg:Text salt:Text created_at:Timestamp"),
+            defaults: [("created_at", .Now)],
+        },
+        TableDef {
+            name: "stat_books",
+            user_scoped: true,
+            pk: ["user_id", "book_hash"],
+            columns: parse_cols("user_id:Text book_hash:Text title:Text authors:Text updated_at:Timestamp deleted_at:Timestamp"),
+            defaults: [("updated_at", .Now)],
+        },
+        TableDef {
+            name: "stat_pages",
+            user_scoped: true,
+            pk: ["user_id", "book_hash", "page", "start_time"],
+            columns: parse_cols("user_id:Text book_hash:Text page:Int start_time:BigInt duration:Int total_pages:Int ext:Json updated_at:Timestamp deleted_at:Timestamp"),
+            defaults: [("updated_at", .Now)],
+        },
+        TableDef {
+            name: "stat_archives",
+            user_scoped: true,
+            pk: ["user_id", "id"],
+            columns: parse_cols("user_id:Text id:BigInt updated_from:Timestamp updated_to:Timestamp row_count:Int bytes:Int object_key:Text created_at:Timestamp"),
+            defaults: [("created_at", .Now)],
+        },
+        TableDef {
+            name: "vocabulary",
+            user_scoped: true,
+            pk: ["user_id", "id"],
+            columns: parse_cols("user_id:Text id:Text lang:Text word_key:Text word:Text state:Text hint:Text occurrences:Json created_at:BigInt modified_at:BigInt deleted_at:BigInt updated_at:Timestamp"),
+            defaults: [("updated_at", .Now)],
+        },
+        TableDef {
+            name: "send_addresses",
+            user_scoped: true,
+            pk: ["user_id"],
+            columns: parse_cols("user_id:Text address:Text enabled:Bool created_at:Timestamp rotated_at:Timestamp"),
+            defaults: [("created_at", .Now)],
+        },
+        TableDef {
+            name: "send_allowed_senders",
+            user_scoped: true,
+            pk: ["id"],
+            columns: parse_cols("id:Text user_id:Text email:Text status:Text created_at:Timestamp"),
+            defaults: [("id", .Uuid), ("created_at", .Now)],
+        },
+        TableDef {
+            name: "send_inbox",
+            user_scoped: true,
+            pk: ["id"],
+            columns: parse_cols("id:Text user_id:Text kind:Text source:Text payload_key:Text url:Text filename:Text subject_tag:Text byte_size:BigInt status:Text claimed_by:Text claimed_at:Timestamp attempts:Int error:Text created_at:Timestamp updated_at:Timestamp"),
+            defaults: [("id", .Uuid), ("created_at", .Now), ("updated_at", .Now)],
+        },
+        TableDef {
+            name: "book_shares",
+            user_scoped: true,
+            pk: ["id"],
+            columns: parse_cols("id:Text token_hash:Text token:Text user_id:Text book_hash:Text book_title:Text book_author:Text book_format:Text book_size:BigInt cfi:Text expires_at:Timestamp revoked_at:Timestamp download_count:Int created_at:Timestamp"),
+            defaults: [("id", .Uuid), ("created_at", .Now)],
+        }
+    ]
+}
+
+pub fn find_table(name: str) -> Option<TableDef> {
+    for def in table_defs() {
+        let found = def.clone()
+        if found.name == name { return .Some(found) }
+    }
+    .None
+}
+
+pub fn col_type(def: TableDef, name: str) -> Option<ColType> {
+    for c in def.columns {
+        if c.name == name { return .Some(c.kind) }
+    }
+    .None
+}
+
+pub fn default_kind(def: TableDef, name: str) -> Option<DefaultKind> {
+    for (col, kind) in def.defaults {
+        if col == name { return .Some(kind) }
+    }
+    .None
+}
+
+pub fn is_pk(def: TableDef, name: str) -> bool {
+    for key in def.pk {
+        if key == name { return true }
+    }
+    false
+}

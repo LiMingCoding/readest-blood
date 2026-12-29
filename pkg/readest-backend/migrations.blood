@@ -1,0 +1,313 @@
+namespace readest_backend
+
+priv const MIGRATION_0001: str = r#"CREATE TABLE users (
+    id TEXT PRIMARY KEY,
+    email TEXT NOT NULL UNIQUE,
+    password_hash TEXT NOT NULL,
+    email_confirmed_at TEXT,
+    confirmed_at TEXT,
+    last_sign_in_at TEXT,
+    app_metadata TEXT NOT NULL DEFAULT '{}',
+    user_metadata TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE books (
+    user_id TEXT NOT NULL,
+    book_hash TEXT NOT NULL,
+    meta_hash TEXT,
+    format TEXT,
+    title TEXT,
+    source_title TEXT,
+    original_filename TEXT,
+    author TEXT,
+    tags TEXT,
+    created_at TEXT,
+    updated_at TEXT,
+    deleted_at TEXT,
+    uploaded_at TEXT,
+    synced_at TEXT NOT NULL,
+    progress TEXT,
+    reading_status TEXT,
+    reading_status_updated_at TEXT,
+    cover_hash TEXT,
+    cover_updated_at TEXT,
+    metadata_updated_at TEXT,
+    group_id TEXT,
+    group_name TEXT,
+    group_updated_at TEXT,
+    page_count INTEGER,
+    metadata TEXT,
+    PRIMARY KEY (user_id, book_hash)
+);
+CREATE INDEX idx_books_user_synced ON books (user_id, synced_at);
+
+CREATE TABLE book_configs (
+    user_id TEXT NOT NULL,
+    book_hash TEXT NOT NULL,
+    meta_hash TEXT,
+    location TEXT,
+    xpointer TEXT,
+    progress TEXT,
+    rsvp_position TEXT,
+    search_config TEXT,
+    view_settings TEXT,
+    tts_packs TEXT,
+    created_at TEXT,
+    updated_at TEXT,
+    deleted_at TEXT,
+    PRIMARY KEY (user_id, book_hash)
+);
+
+CREATE TABLE book_notes (
+    user_id TEXT NOT NULL,
+    book_hash TEXT NOT NULL,
+    meta_hash TEXT,
+    id TEXT NOT NULL,
+    type TEXT,
+    cfi TEXT,
+    xpointer0 TEXT,
+    xpointer1 TEXT,
+    text TEXT,
+    style TEXT,
+    color TEXT,
+    note TEXT,
+    page INTEGER,
+    global INTEGER,
+    ink TEXT,
+    crosspoint TEXT,
+    created_at TEXT,
+    updated_at TEXT,
+    deleted_at TEXT,
+    PRIMARY KEY (user_id, book_hash, id)
+);
+
+CREATE TABLE files (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    book_hash TEXT,
+    file_key TEXT NOT NULL UNIQUE,
+    file_size INTEGER NOT NULL,
+    replica_kind TEXT,
+    replica_id TEXT,
+    created_at TEXT,
+    updated_at TEXT,
+    deleted_at TEXT
+);
+CREATE INDEX idx_files_user_id_deleted_at ON files (user_id, deleted_at);
+CREATE INDEX idx_files_file_key ON files (file_key);
+CREATE INDEX idx_files_replica_lookup ON files (user_id, replica_kind, replica_id);"#
+
+priv const MIGRATION_0002: str = r#"-- Replicas (CRDT-backed cross-device metadata, kinds allowlisted server-side).
+CREATE TABLE replicas (
+    user_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    replica_id TEXT NOT NULL,
+    fields_jsonb TEXT NOT NULL DEFAULT '{}',
+    manifest_jsonb TEXT,
+    deleted_at_ts TEXT,
+    reincarnation TEXT,
+    updated_at_ts TEXT NOT NULL,
+    schema_version INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT,
+    modified_at TEXT,
+    PRIMARY KEY (user_id, kind, replica_id)
+);
+CREATE INDEX idx_replicas_pull_cursor ON replicas (user_id, kind, updated_at_ts);
+
+-- Per-account PBKDF2 salt for the encrypted-fields envelope. salt is base64.
+CREATE TABLE replica_keys (
+    user_id TEXT NOT NULL,
+    salt_id TEXT NOT NULL,
+    alg TEXT NOT NULL,
+    salt TEXT NOT NULL,
+    created_at TEXT,
+    PRIMARY KEY (user_id, salt_id)
+);
+
+-- Reading statistics (KOReader-compatible page events).
+CREATE TABLE stat_books (
+    user_id TEXT NOT NULL,
+    book_hash TEXT NOT NULL,
+    title TEXT NOT NULL DEFAULT '',
+    authors TEXT NOT NULL DEFAULT '',
+    updated_at TEXT,
+    deleted_at TEXT,
+    PRIMARY KEY (user_id, book_hash)
+);
+CREATE INDEX idx_stat_books_user_updated ON stat_books (user_id, updated_at);
+
+CREATE TABLE stat_pages (
+    user_id TEXT NOT NULL,
+    book_hash TEXT NOT NULL,
+    page INTEGER NOT NULL,
+    start_time INTEGER NOT NULL,
+    duration INTEGER NOT NULL DEFAULT 0,
+    total_pages INTEGER NOT NULL DEFAULT 0,
+    ext TEXT,
+    updated_at TEXT,
+    deleted_at TEXT,
+    PRIMARY KEY (user_id, book_hash, page, start_time)
+);
+CREATE INDEX idx_stat_pages_user_updated ON stat_pages (user_id, updated_at);
+
+-- Reading-statistics archive manifest (hot-window tiering). Select-only in the
+-- self-hosted backend: no compaction job exists, so it always stays empty.
+CREATE TABLE stat_archives (
+    user_id TEXT NOT NULL,
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    updated_from TEXT NOT NULL,
+    updated_to TEXT NOT NULL,
+    row_count INTEGER NOT NULL,
+    bytes INTEGER NOT NULL,
+    object_key TEXT NOT NULL UNIQUE,
+    created_at TEXT
+);
+CREATE INDEX idx_stat_archives_user_to ON stat_archives (user_id, updated_to);
+
+-- Vocabulary builder sync: one row per looked-up word.
+CREATE TABLE vocabulary (
+    user_id TEXT NOT NULL,
+    id TEXT NOT NULL,
+    lang TEXT NOT NULL,
+    word_key TEXT NOT NULL,
+    word TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'none',
+    hint TEXT,
+    occurrences TEXT NOT NULL DEFAULT '[]',
+    created_at INTEGER NOT NULL,
+    modified_at INTEGER NOT NULL,
+    deleted_at INTEGER,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (user_id, id)
+);
+CREATE INDEX idx_vocabulary_user_updated ON vocabulary (user_id, updated_at, id);"#
+
+priv const MIGRATION_0003: str = r#"-- Send to Readest — inbound capture (email / web / extension).
+--
+-- Out-of-app channels drop a raw payload into `send_inbox`; a Readest client
+-- drains it through the normal import pipeline. `send_inbox` state transitions
+-- go ONLY through the RPCs re-implemented in `src/rest/rpc.rs` (claim / renew /
+-- complete / fail), so a client cannot forge `done`/`failed` or reset another
+-- device's claim.
+
+-- Per-user inbound email address (local part of `<address>@send.readest.com`).
+CREATE TABLE send_addresses (
+    user_id TEXT NOT NULL,
+    address TEXT NOT NULL UNIQUE,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT,
+    rotated_at TEXT,
+    PRIMARY KEY (user_id)
+);
+CREATE INDEX idx_send_addresses_address ON send_addresses (address);
+
+-- Approved-sender allowlist. `pending` rows are senders awaiting one-click approval.
+CREATE TABLE send_allowed_senders (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    email TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'approved',
+    created_at TEXT,
+    UNIQUE (user_id, email)
+);
+CREATE INDEX idx_send_allowed_senders_user ON send_allowed_senders (user_id);
+
+-- The capture inbox. Rows are kept after `done`/`failed` as the user's
+-- "Recent activity" log.
+CREATE TABLE send_inbox (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    source TEXT NOT NULL,
+    payload_key TEXT,
+    url TEXT,
+    filename TEXT,
+    subject_tag TEXT,
+    byte_size INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'pending',
+    claimed_by TEXT,
+    claimed_at TEXT,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    error TEXT,
+    created_at TEXT,
+    updated_at TEXT
+);
+CREATE INDEX idx_send_inbox_user_status ON send_inbox (user_id, status, created_at);"#
+
+priv const MIGRATION_0004: str = r#"-- Book shares — time-limited public share links.
+--
+-- A share snapshots the book's metadata (title/author/format/size) and a
+-- hashed bearer token at create time. Public landing-page routes resolve the
+-- row by token_hash only and never read the plaintext token; owner routes
+-- read the token back so they can copy links. The download counter is bumped
+-- through the `increment_book_share_download` RPC (re-implemented in
+-- src/rest/rpc.rs) so concurrent beacons cannot race a read-modify-write.
+
+CREATE TABLE book_shares (
+    id TEXT PRIMARY KEY,
+    token_hash TEXT NOT NULL UNIQUE,
+    token TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    book_hash TEXT NOT NULL,
+    book_title TEXT NOT NULL,
+    book_author TEXT,
+    book_format TEXT NOT NULL,
+    book_size INTEGER NOT NULL DEFAULT 0,
+    cfi TEXT,
+    expires_at TEXT NOT NULL,
+    revoked_at TEXT,
+    download_count INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT
+);
+CREATE INDEX idx_book_shares_user_id ON book_shares (user_id);
+CREATE INDEX idx_book_shares_user_id_book_hash ON book_shares (user_id, book_hash);"#
+
+struct Migration {
+    name: str
+    sql: str
+}
+
+priv fn all_migrations() -> Vec<Migration> {
+    [
+        Migration { name: "0001_core", sql: MIGRATION_0001 },
+        Migration { name: "0002_rest", sql: MIGRATION_0002 },
+        Migration { name: "0003_send_to_readest", sql: MIGRATION_0003 },
+        Migration { name: "0004_book_shares", sql: MIGRATION_0004 },
+    ]
+}
+
+fn migration_applied(mut db: bsqlite.Database, name: str) -> bool
+    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error }
+{
+    let rs = db.query_params("SELECT 1 FROM _readest_migrations WHERE name = ?", [.Text(std.bytes.of_str(name))])?
+    rs.rows.len() > 0u64
+}
+
+pub fn init_db(path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let db = open_db(path)?
+    let done: Result<u8, bsqlite.Error> = try {
+        let _ = db.exec("PRAGMA foreign_keys = ON")?
+        let _ = db.exec("CREATE TABLE IF NOT EXISTS _readest_migrations (name TEXT PRIMARY KEY, applied_at TEXT)")?
+        for m in all_migrations() {
+            if !migration_applied(mut db, m.name)? {
+                let _ = db.exec(m.sql)?
+                let _ = db.exec_params(
+                    "INSERT INTO _readest_migrations (name, applied_at) VALUES (?, ?)",
+                    [.Text(std.bytes.of_str(m.name)), .Text(std.bytes.of_str(now_iso()))],
+                )?
+            }
+        }
+        .Ok(0u8)
+    } catch {
+        err => .Err(err)
+    }
+    match done {
+        .Ok(_) => db,
+        .Err(err) => {
+            bsqlite.Database.close(move db)
+            fail err
+        },
+    }
+}

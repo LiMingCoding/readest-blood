@@ -1,0 +1,70 @@
+namespace readest_backend
+
+pub fn dispatch(mut req: http.Request, cfg: Config) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ApiError } {
+    let db = try {
+        init_db(cfg.db_path)?
+    } catch {
+        _ => fail ApiError.pgrst(500u16, "XX000", "Internal Server Error")
+    }
+    defer bsqlite.Database.close(move db)
+    match req.route_id() {
+        0u32 => handle_health(),
+        1u32 => handle_local(mut db, cfg)?,
+        2u32 => handle_signup(mut db, cfg, req)?,
+        3u32 => handle_token(mut db, cfg, req)?,
+        4u32 => handle_user(mut db, cfg, req)?,
+        5u32 => handle_logout(req)?,
+        6u32 => handle_get(mut db, cfg, req, req.param(0u64) ?? "")?,
+        7u32 => handle_post(mut db, cfg, req, req.param(0u64) ?? "")?,
+        8u32 => handle_patch(mut db, cfg, req, req.param(0u64) ?? "")?,
+        9u32 => handle_delete(mut db, cfg, req, req.param(0u64) ?? "")?,
+        10u32 => handle_rpc(mut db, cfg, req, req.param(0u64) ?? "")?,
+        11u32 => handle_storage_get(cfg, req, pct_decode(req.param(0u64) ?? ""))?,
+        12u32 => handle_storage_put(cfg, req, pct_decode(req.param(0u64) ?? ""))?,
+        13u32 => handle_storage_delete(cfg, req.param(0u64) ?? "")?,
+        14u32 => handle_storage_head(cfg, req, pct_decode(req.param(0u64) ?? ""))?,
+        _ => http.Response.status(501u16),
+    }
+}
+
+layer ReadestApi(cfg: Config): http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/auth/v1/health", 0u32)?
+        b.add(.Post, "/auth/v1/local", 1u32)?
+        b.add(.Post, "/auth/v1/signup", 2u32)?
+        b.add(.Post, "/auth/v1/token", 3u32)?
+        b.add(.Get, "/auth/v1/user", 4u32)?
+        b.add(.Post, "/auth/v1/logout", 5u32)?
+        b.add(.Get, "/rest/v1/{table}", 6u32)?
+        b.add(.Post, "/rest/v1/{table}", 7u32)?
+        b.add(.Patch, "/rest/v1/{table}", 8u32)?
+        b.add(.Delete, "/rest/v1/{table}", 9u32)?
+        b.add(.Post, "/rest/v1/rpc/{fn_name}", 10u32)?
+        b.add(.Get, "/storage/v1/object/*key", 11u32)?
+        b.add(.Put, "/storage/v1/object/*key", 12u32)?
+        b.add(.Delete, "/storage/v1/object/*key", 13u32)?
+        b.add(.Head, "/storage/v1/object/*key", 14u32)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let cors = Config.cors_config(cfg)
+        if http.cors_preflight(req.wire(), req.rx.view_of(), cors) is .Some(pre) {
+            return pre
+        }
+        match http.unmatched_response(req) {
+            .Some(miss) => {
+                http.apply_cors(req.wire(), req.rx.view_of(), mut miss, cors)
+                return miss
+            },
+            .None => (),
+        }
+        let ans = try {
+            dispatch(mut req, cfg)?
+        } catch {
+            err => ApiError.response(err),
+        }
+        http.apply_cors(req.wire(), req.rx.view_of(), mut ans, cors)
+        ans
+    }
+}

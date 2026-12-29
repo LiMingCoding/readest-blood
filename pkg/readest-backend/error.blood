@@ -1,0 +1,36 @@
+namespace readest_backend
+
+pub enum ApiError {
+    Auth { status: u16, code: str, message: str }
+    PgRst { status: u16, code: str, message: str }
+}
+
+pub fn ApiError.auth(status: u16, code: str, message: str) -> ApiError {
+    .Auth { status, code: code.clone(), message: message.clone() }
+}
+
+pub fn ApiError.pgrst(status: u16, code: str, message: str) -> ApiError {
+    .PgRst { status, code: code.clone(), message: message.clone() }
+}
+
+pub fn ApiError.response(e: ApiError) -> http.Response {
+    let obj = std.json.object()
+    let status: u16 = match e {
+        .Auth { status: s, code, message } => {
+            obj.push("code", std.json.Value.from_u64(s.to_u64()))
+            obj.push("error_code", .Str { value: code.clone() })
+            obj.push("msg", .Str { value: message.clone() })
+            s
+        },
+        .PgRst { status: s, code, message } => {
+            obj.push("code", .Str { value: code.clone() })
+            obj.push("message", .Str { value: message.clone() })
+            s
+        },
+    }
+    http.Response.json(status, obj.finish())
+}
+
+pub fn answer_error(e: ApiError) -> http.Response {
+    ApiError.response(e)
+}

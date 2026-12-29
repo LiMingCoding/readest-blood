@@ -1,0 +1,488 @@
+namespace readest_backend
+
+@derive(Eq, Show)
+pub enum RangeOutcome {
+    Absent
+    Satisfiable { start: u64, end: u64 }
+    Unsatisfiable
+}
+
+@derive(Eq, Show)
+pub enum ContentRangeOutcome {
+    Absent
+    Chunk { start: u64, end: u64, total: u64 }
+    Invalid
+}
+
+pub fn storage_header(req: http.Request, name: str) -> str {
+    req.header(name) ?? ""
+}
+
+priv fn parse_u64_opt(s: str) -> Option<u64> {
+    try {
+        .Some(std.num.parse_u64(s)?)
+    } catch {
+        _ => .None
+    }
+}
+
+pub fn resolve_storage_key(cfg: Config, key: str) -> str fails { ApiError } {
+    let trimmed = std.text.trim_matches(key, "/")
+    if trimmed.len() == 0u64 {
+        fail ApiError.pgrst(400u16, "PGRST200", "empty object key")
+    }
+    for seg in std.text.split(trimmed, "/") {
+        if seg.len() == 0u64 || seg == "." || seg == ".." {
+            fail ApiError.pgrst(400u16, "PGRST200", "invalid object key")
+        }
+        for i in 0u64..seg.len() {
+            let b: u8 = seg.byte(i)
+            if b == 92u8 || b == 0u8 {
+                fail ApiError.pgrst(400u16, "PGRST200", "invalid object key")
+            }
+        }
+    }
+    "${cfg.storage_path}/${trimmed}"
+}
+
+pub fn etag_for(st: std.sys.Stat) -> str {
+    let mtime = st.modified.ns / 1_000_000_000
+    let size_hex = std.text.fmt_hex_u64(st.len, 1u64)
+    let time_hex = std.text.fmt_hex_u64(mtime.to_u64(), 1u64)
+    "\"${size_hex}-${time_hex}\""
+}
+
+pub fn content_type_for(key: str) -> str {
+    let dot: Option<u64> = try { .Some(std.text.rfind(key, ".")?) } catch { std.NotFound {} => .None }
+    if dot is .None {
+        return "application/octet-stream"
+    }
+    let at = dot ?? 0u64
+    let ext = std.text.lower(key[at + 1u64..])
+    match ext {
+        "epub" => "application/epub+zip",
+        "pdf" => "application/pdf",
+        "mobi" => "application/x-mobipocket-ebook",
+        "azw" | "azw3" => "application/vnd.amazon.ebook",
+        "cbz" => "application/vnd.comicbook+zip",
+        "cbr" => "application/vnd.comicbook-rar",
+        "fb2" => "application/x-fictionbook+xml",
+        "txt" | "md" => "text/plain; charset=utf-8",
+        "html" | "htm" => "text/html; charset=utf-8",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "json" => "application/json",
+        "mp3" => "audio/mpeg",
+        "m4a" => "audio/mp4",
+        "wav" => "audio/wav",
+        "mp4" => "video/mp4",
+        _ => "application/octet-stream",
+    }
+}
+
+pub fn if_none_match_matches(raw: str, etag: str) -> bool {
+    if raw.len() == 0u64 {
+        return false
+    }
+    for part in std.text.split(raw, ",") {
+        let t = std.text.trim(part)
+        if t == "*" || t == etag {
+            return true
+        }
+    }
+    false
+}
+
+pub fn if_range_allows_range(raw: str, etag: str) -> bool {
+    if raw.len() == 0u64 {
+        return true
+    }
+    raw == etag
+}
+
+pub fn parse_range(raw: str, len: u64) -> RangeOutcome {
+    if raw.len() == 0u64 {
+        return .Absent
+    }
+    if len == 0u64 {
+        return .Unsatisfiable
+    }
+    if !std.text.starts_with(raw, "bytes=") {
+        return .Absent
+    }
+    let spec = std.text.trim(raw[6u64..])
+    if spec.contains(",") {
+        return .Absent
+    }
+    let pair: Option<std.text.Pair> = try {
+        .Some(std.text.split_once(spec, "-")?)
+    } catch {
+        _ => .None
+    }
+    if pair is .None {
+        return .Absent
+    }
+    let p = pair ?? std.text.Pair { before: "", after: "" }
+    let last = len - 1u64
+    if std.text.is_empty(p.before) {
+        let n = parse_u64_opt(p.after)
+        if n is .None {
+            return .Absent
+        }
+        let nv = n ?? 0u64
+        if nv == 0u64 {
+            return .Unsatisfiable
+        }
+        let start = if len > nv { len - nv } else { 0u64 }
+        .Satisfiable { start, end: last }
+    } else {
+        let s = parse_u64_opt(p.before)
+        if s is .None {
+            return .Absent
+        }
+        let sv = s ?? 0u64
+        let e: Option<u64> = if std.text.is_empty(p.after) {
+            .Some(last)
+        } else {
+            let ev = parse_u64_opt(p.after)
+            if ev is .None {
+                return .Absent
+            }
+            let v = ev ?? 0u64
+            .Some(if v < last { v } else { last })
+        }
+        let ev = e ?? last
+        if sv > ev || sv >= len {
+            return .Unsatisfiable
+        }
+        .Satisfiable { start: sv, end: ev }
+    }
+}
+
+pub fn parse_content_range(raw: str) -> ContentRangeOutcome {
+    if raw.len() == 0u64 {
+        return .Absent
+    }
+    if !std.text.starts_with(raw, "bytes ") {
+        return .Invalid
+    }
+    let spec = std.text.trim(raw[6u64..])
+    let pr: Option<std.text.Pair> = try {
+        .Some(std.text.split_once(spec, "/")?)
+    } catch {
+        _ => .None
+    }
+    if pr is .None {
+        return .Invalid
+    }
+    let p = pr ?? std.text.Pair { before: "", after: "" }
+    let total = parse_u64_opt(std.text.trim(p.after)) ?? 0u64
+    if total == 0u64 {
+        return .Invalid
+    }
+    let range: Option<std.text.Pair> = try {
+        .Some(std.text.split_once(std.text.trim(p.before), "-")?)
+    } catch {
+        _ => .None
+    }
+    if range is .None {
+        return .Invalid
+    }
+    let r = range ?? std.text.Pair { before: "", after: "" }
+    let s = parse_u64_opt(r.before)
+    let e = parse_u64_opt(r.after)
+    if s is .None || e is .None {
+        return .Invalid
+    }
+    let sv = s ?? 0u64
+    let ev = e ?? 0u64
+    if sv > ev || ev >= total {
+        return .Invalid
+    }
+    .Chunk { start: sv, end: ev, total }
+}
+
+priv fn storage_error(e: std.sys.IoError) -> ApiError {
+    if e.kind is .NotFound {
+        ApiError.pgrst(404u16, "PGRST116", "object not found")
+    } else {
+        ApiError.pgrst(500u16, "XX000", "Internal Server Error")
+    }
+}
+
+priv fn read_range_bytes(path: str, start: u64, range_len: u64) -> Vec<u8>
+    needs { std.sys.Fs } fails { ApiError }
+{
+    if range_len == 0u64 {
+        return Vec.new<u8>()
+    }
+    let fd = try {
+        std.sys.Fs.open(path, .Read)?
+    } catch {
+        err => fail storage_error(err)
+    }
+    let into = std.bytes.Bytes.with_capacity(range_len)
+    let got: Result<u64, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.read_at(fd, start, range_len, mut into)?)
+    } catch {
+        err => .Err(err)
+    }
+    let _ = try { std.sys.Fs.close(move fd)? } catch { _ => () }
+    let n = match got {
+        .Ok(v) => v,
+        .Err(err) => fail storage_error(err),
+    }
+    if n == range_len {
+        into.into_vec()
+    } else {
+        Vec.new<u8>()
+    }
+}
+
+pub fn handle_storage_get(cfg: Config, req: http.Request, key: str) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock } fails { ApiError }
+{
+    let path = resolve_storage_key(cfg, key)?
+    let st = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        err => fail storage_error(err)
+    }
+    let etag = etag_for(st)
+    let ct = content_type_for(key)
+    if if_none_match_matches(storage_header(req, "If-None-Match"), etag) {
+        return http.Response {
+            status: 304u16,
+            content_type: "",
+            headers: "ETag: ${etag}\r\n",
+            body: http.Body.Empty,
+        }
+    }
+    let range_hdr = storage_header(req, "Range")
+    let range: RangeOutcome = if if_range_allows_range(storage_header(req, "If-Range"), etag) {
+        parse_range(range_hdr, st.len)
+    } else {
+        .Absent
+    }
+    match range {
+        .Unsatisfiable => http.Response {
+            status: 416u16,
+            content_type: "",
+            headers: "Content-Range: bytes */${st.len}\r\n",
+            body: http.Body.Empty,
+        },
+        .Satisfiable { start, end } => {
+            let range_len = end - start + 1u64
+            let data = read_range_bytes(path, start, range_len)?
+            http.Response {
+                status: 206u16,
+                content_type: ct,
+                headers: "Content-Range: bytes ${start}-${end}/${st.len}\r\nETag: ${etag}\r\nAccept-Ranges: bytes\r\nCache-Control: private, max-age=3600\r\n",
+                body: http.Body.Bytes(data),
+            }
+        },
+        .Absent => {
+            let data = read_range_bytes(path, 0u64, st.len)?
+            http.Response {
+                status: 200u16,
+                content_type: ct,
+                headers: "ETag: ${etag}\r\nAccept-Ranges: bytes\r\nCache-Control: private, max-age=3600\r\n",
+                body: http.Body.Bytes(data),
+            }
+        },
+    }
+}
+
+pub fn handle_storage_head(cfg: Config, req: http.Request, key: str) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock } fails { ApiError }
+{
+    let path = resolve_storage_key(cfg, key)?
+    let st = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        err => fail storage_error(err)
+    }
+    let etag = etag_for(st)
+    if if_none_match_matches(storage_header(req, "If-None-Match"), etag) {
+        return http.Response {
+            status: 304u16,
+            content_type: "",
+            headers: "ETag: ${etag}\r\n",
+            body: http.Body.Empty,
+        }
+    }
+    http.Response {
+        status: 200u16,
+        content_type: content_type_for(key),
+        headers: "ETag: ${etag}\r\nAccept-Ranges: bytes\r\n",
+        body: http.Body.SizedEmpty(st.len),
+    }
+}
+
+pub fn handle_storage_delete(cfg: Config, key: str) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock } fails { ApiError }
+{
+    let path = resolve_storage_key(cfg, key)?
+    let done: Result<bool, std.sys.IoError> = try {
+        std.sys.Fs.remove(path)?
+        .Ok(true)
+    } catch {
+        err => if err.kind is .NotFound { .Ok(false) } else { .Err(err) },
+    }
+    match done {
+        .Ok(_) => http.Response.empty(204u16),
+        .Err(err) => fail storage_error(err),
+    }
+}
+
+priv fn part_path_for(path: str) -> str fails { ApiError } {
+    let parent: Option<str> = try {
+        .Some(std.path.parent(path)?)
+    } catch {
+        _ => .None
+    }
+    let leaf: Option<str> = try {
+        .Some(std.path.file_name(path)?)
+    } catch {
+        _ => .None
+    }
+    if parent is .None || leaf is .None {
+        fail ApiError.pgrst(400u16, "PGRST200", "invalid object key")
+    }
+    let p = parent ?? ""
+    let l = leaf ?? "object"
+    "${p}/.${l}.part"
+}
+
+priv fn write_all_at(fd: std.os.Fd, at: u64, data: [u8]) -> u64
+    needs { std.sys.Fs } fails { std.sys.IoError }
+{
+    let off = 0u64
+    loop {
+        if off >= data.len { return off }
+        let n = std.sys.Fs.write_at(fd, at + off, data[off..data.len])?
+        if n == 0u64 { return off }
+        off = off + n
+    }
+}
+
+pub fn handle_storage_put(cfg: Config, req: http.Request, key: str) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ApiError }
+{
+    let path = resolve_storage_key(cfg, key)?
+    let parent: Option<str> = try {
+        .Some(std.path.parent(path)?)
+    } catch {
+        _ => .None
+    }
+    if parent is .None {
+        fail ApiError.pgrst(400u16, "PGRST200", "invalid object key")
+    }
+    let _ = try {
+        std.sys.Fs.make_dir_all(parent ?? "")?
+    } catch {
+        err => fail storage_error(err)
+    }
+    let bs: [u8] = req.body_bytes()
+    let body: Vec<u8> = Vec.with_capacity(bs.len())
+    for i in 0u64..bs.len() {
+        body.push(bs[i])
+    }
+    match parse_content_range(storage_header(req, "Content-Range")) {
+        .Invalid => fail ApiError.pgrst(400u16, "PGRST200", "invalid Content-Range header"),
+        .Absent => {
+            let uid = try {
+                std.Uuid.v4()?.text()
+            } catch {
+                _ => fail ApiError.pgrst(500u16, "XX000", "Internal Server Error")
+            }
+            let base = parent ?? ""
+            let tmp = "${base}/.${uid}.tmp"
+            let written: Result<u8, std.sys.IoError> = try {
+                std.sys.Fs.write(tmp, body)?
+                std.sys.Fs.rename(tmp, path)?
+                .Ok(0u8)
+            } catch {
+                err => {
+                    let _ = try { std.sys.Fs.remove(tmp)? } catch { _ => () }
+                    .Err(err)
+                },
+            }
+            match written {
+                .Ok(_) => http.Response.empty(200u16),
+                .Err(err) => fail storage_error(err),
+            }
+        },
+        .Chunk { start, end, total } => {
+            let expected = end - start + 1u64
+            if body.len() != expected {
+                fail ApiError.pgrst(400u16, "PGRST200", "chunk length mismatch")
+            }
+            let part = part_path_for(path)?
+            let fd = try {
+                std.sys.Fs.open(part, .ReadWriteCreate)?
+            } catch {
+                err => fail storage_error(err)
+            }
+            let done: Result<u64, std.sys.IoError> = try {
+                if start == 0u64 {
+                    std.sys.Fs.truncate(fd, 0u64)?
+                }
+                let _ = write_all_at(fd, start, body.view_of())?
+                let size = std.sys.Fs.size(fd)?
+                .Ok(size)
+            } catch {
+                err => .Err(err)
+            }
+            let _ = try { std.sys.Fs.close(move fd)? } catch { _ => () }
+            let size = match done {
+                .Ok(s) => s,
+                .Err(err) => fail storage_error(err),
+            }
+            if end == total - 1u64 {
+                if size != total {
+                    fail ApiError.pgrst(400u16, "PGRST200", "incomplete object")
+                }
+                let _ = try {
+                    std.sys.Fs.rename(part, path)?
+                } catch {
+                    err => fail storage_error(err)
+                }
+            }
+            http.Response.empty(200u16)
+        },
+    }
+}
+
+pub fn cleanup_stale_parts(root: str, max_age_secs: u64) -> u64
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError }
+{
+    let now_ns = std.sys.Clock.wall().ns.to_u64()
+    let cutoff = now_ns - (max_age_secs * 1_000_000_000u64)
+    let entries = std.fs_ops.walk_dir(root)?
+    let removed = 0u64
+    for entry in entries {
+        let name: Option<str> = try {
+            .Some(std.path.file_name(entry.path)?)
+        } catch {
+            _ => .None
+        }
+        if name is .None { continue }
+        let n = name ?? ""
+        if !(std.text.starts_with(n, ".") && std.text.ends_with(n, ".part")) { continue }
+        let st: Option<std.sys.Stat> = try {
+            .Some(std.sys.Fs.stat(entry.path)?)
+        } catch {
+            _ => .None
+        }
+        if st is .None { continue }
+        if (st ?? std.sys.Stat { kind: .File, len: 0u64, modified: std.time.Timestamp { ns: 0 }, inode: 0u64 }).modified.ns.to_u64() < cutoff {
+            let _ = try { std.sys.Fs.remove(entry.path)? } catch { _ => () }
+            removed = removed + 1u64
+        }
+    }
+    removed
+}

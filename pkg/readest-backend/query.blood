@@ -1,0 +1,573 @@
+namespace readest_backend
+
+@derive(Eq, Show)
+pub enum FilterOp {
+    Eq
+    Neq
+    Gt
+    Gte
+    Lt
+    Lte
+    Like
+    ILike
+    Is
+    In
+    Not
+}
+
+pub enum FilterVal {
+    Null
+    Bool(bool)
+    Str(str)
+    List(Vec<str>)
+}
+
+pub struct Filter {
+    pub col: str
+    pub op: FilterOp
+    pub val: FilterVal
+}
+
+pub enum FilterExpr {
+    Cond { f: Filter }
+    And { items: Vec<FilterExpr> }
+    Or { items: Vec<FilterExpr> }
+    Not { inner: FilterExpr }
+}
+
+pub struct Order {
+    pub col: str
+    pub desc: bool
+}
+
+pub enum SelectSpec {
+    All
+    Cols(Vec<str>)
+    Count
+}
+
+pub struct RestQuery {
+    pub select: SelectSpec
+    pub filters: Vec<FilterExpr>
+    pub order: Vec<Order>
+    pub limit: Option<i64>
+    pub offset: i64
+    pub on_conflict: Vec<str>
+}
+
+pub struct WhereBuilder {
+    pub sql: str
+    pub params: Vec<bsqlite.OwnedVal>
+}
+
+fn bad_filter(msg: str) -> ApiError {
+    ApiError.pgrst(400u16, "PGRST100", msg)
+}
+
+priv fn split_top_level(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur: str = ""
+    let depth = 0i64
+    let in_quote = false
+    let n = s.len()
+    let i = 0u64
+    loop {
+        if i >= n { break }
+        let c = s.byte(i)
+        if c == 92u8 && i + 1u64 < n {
+            cur.push(s[i..i + 2u64])
+            i = i + 2u64
+            continue
+        }
+        if c == 34u8 {
+            in_quote = !in_quote
+            cur.push(s[i..i + 1u64])
+        } else if c == 40u8 && !in_quote {
+            depth = depth + 1
+            cur.push(s[i..i + 1u64])
+        } else if c == 41u8 && !in_quote {
+            depth = depth - 1
+            cur.push(s[i..i + 1u64])
+        } else if c == 44u8 && !in_quote && depth == 0 {
+            let item = std.text.trim(cur)
+            if item.len() > 0u64 { out.push(item.clone()) }
+            std.mem.replace(mut cur, "")
+        } else {
+            cur.push(s[i..i + 1u64])
+        }
+        i = i + 1u64
+    }
+    let tail = std.text.trim(cur)
+    if tail.len() > 0u64 { out.push(tail.clone()) }
+    out
+}
+
+priv fn strip_wrapper(s0: str, name: str) -> Option<str> {
+    let s = std.text.trim(s0)
+    let prefix = "${name}("
+    if !std.text.starts_with(s, prefix) { return .None }
+    let start = prefix.len()
+    let depth = 1i64
+    let in_quote = false
+    let i = start
+    let n = s.len()
+    loop {
+        if i >= n { return .None }
+        let c = s.byte(i)
+        if c == 92u8 {
+            i = i + 2u64
+            continue
+        }
+        if c == 34u8 {
+            in_quote = !in_quote
+        } else if c == 40u8 && !in_quote {
+            depth = depth + 1
+        } else if c == 41u8 && !in_quote {
+            depth = depth - 1
+            if depth == 0 {
+                if std.text.trim(s[i + 1u64..]).len() == 0u64 {
+                    return .Some(s[start..i].clone())
+                }
+                return .None
+            }
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn strip_outer_parens(s0: str) -> str {
+    let s = std.text.trim(s0)
+    if !std.text.starts_with(s, "(") || !std.text.ends_with(s, ")") { return s.clone() }
+    let depth = 0i64
+    let in_quote = false
+    let i = 0u64
+    let n = s.len()
+    loop {
+        if i >= n { return s.clone() }
+        let c = s.byte(i)
+        if c == 92u8 {
+            i = i + 2u64
+            continue
+        }
+        if c == 34u8 {
+            in_quote = !in_quote
+        } else if c == 40u8 && !in_quote {
+            depth = depth + 1
+        } else if c == 41u8 && !in_quote {
+            depth = depth - 1
+            if depth == 0 {
+                if i == n - 1u64 { return s[1u64..n - 1u64].clone() }
+                return s.clone()
+            }
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn unquote(s0: str) -> str {
+    let s = std.text.trim(s0)
+    if s.len() >= 2u64 && std.text.starts_with(s, "\"") && std.text.ends_with(s, "\"") {
+        let out: str = ""
+        let inner = s[1u64..s.len() - 1u64]
+        let i = 0u64
+        let n = inner.len()
+        loop {
+            if i >= n { break }
+            if inner.byte(i) == 92u8 && i + 1u64 < n {
+                out.push(inner[i + 1u64..i + 2u64])
+                i = i + 2u64
+            } else {
+                out.push(inner[i..i + 1u64])
+                i = i + 1u64
+            }
+        }
+        out
+    } else {
+        s.clone()
+    }
+}
+
+priv fn parse_scalar(s0: str) -> FilterVal {
+    let s = std.text.trim(s0)
+    if s == "null" { return .Null }
+    if s == "true" { return .Bool(true) }
+    if s == "false" { return .Bool(false) }
+    .Str(unquote(s))
+}
+
+priv fn parse_list(s0: str) -> FilterVal fails { ApiError } {
+    let s = std.text.trim(s0)
+    if !std.text.starts_with(s, "(") || !std.text.ends_with(s, ")") {
+        fail bad_filter("invalid in-list")
+    }
+    let inner = s[1u64..s.len() - 1u64]
+    let items: Vec<str> = []
+    for part in split_top_level(inner) {
+        items.push(unquote(part))
+    }
+    .List(items)
+}
+
+priv fn parse_op(raw: str) -> (FilterOp, FilterVal) fails { ApiError } {
+    let pair = try {
+        std.text.split_once(raw, ".")?
+    } catch {
+        std.NotFound {} => fail bad_filter("missing operator")
+    }
+    let op = pair.before
+    let rest = pair.after
+    if op == "not" {
+        let p = try {
+            std.text.split_once(rest, ".")?
+        } catch {
+            std.NotFound {} => fail bad_filter("missing operator after not")
+        }
+        if p.before != "is" && p.before != "eq" && p.before != "in" && p.before != "like" && p.before != "ilike" {
+            fail bad_filter("unsupported negated operator")
+        }
+        let (_, inner_val) = parse_op(rest)?
+        return (.Not, inner_val)
+    }
+    let (base_op, val): (FilterOp, FilterVal) = match op {
+        "eq" => (.Eq, parse_scalar(rest)),
+        "neq" => (.Neq, parse_scalar(rest)),
+        "gt" => (.Gt, parse_scalar(rest)),
+        "gte" => (.Gte, parse_scalar(rest)),
+        "lt" => (.Lt, parse_scalar(rest)),
+        "lte" => (.Lte, parse_scalar(rest)),
+        "like" => (.Like, parse_scalar(rest)),
+        "ilike" => (.ILike, parse_scalar(rest)),
+        "is" => (.Is, parse_scalar(rest)),
+        "in" => (.In, parse_list(rest)?),
+        _ => fail bad_filter("unsupported operator"),
+    }
+    (base_op, val)
+}
+
+priv fn parse_filter(s0: str) -> FilterExpr fails { ApiError } {
+    let unwrapped = strip_outer_parens(s0)
+    let s = std.text.trim(unwrapped)
+    if s.len() == 0u64 { return .And { items: [] } }
+    if strip_wrapper(s, "and") is .Some(inner) {
+        let items: Vec<FilterExpr> = []
+        for part in split_top_level(inner) {
+            items.push(parse_filter(part)?)
+        }
+        return .And { items }
+    }
+    if strip_wrapper(s, "or") is .Some(inner) {
+        let items: Vec<FilterExpr> = []
+        for part in split_top_level(inner) {
+            items.push(parse_filter(part)?)
+        }
+        return .Or { items }
+    }
+    let parts = split_top_level(s)
+    if parts.len() > 1u64 {
+        let items: Vec<FilterExpr> = []
+        for part in parts {
+            items.push(parse_filter(part)?)
+        }
+        return .Or { items }
+    }
+    let pair = try {
+        std.text.split_once(s, ".")?
+    } catch {
+        std.NotFound {} => fail bad_filter("invalid filter")
+    }
+    let col = pair.before
+    let raw_op = pair.after
+    if std.text.starts_with(raw_op, "not.") {
+        let (inner_op, inner_val) = parse_op(raw_op[4..])?
+        return .Not { inner: .Cond { f: Filter { col: col.clone(), op: inner_op, val: inner_val } } }
+    }
+    let (op, val) = parse_op(raw_op)?
+    .Cond { f: Filter { col: col.clone(), op, val } }
+}
+
+pub fn parse_query(raw0: str) -> RestQuery fails { ApiError } {
+    let replaced = std.text.replace(raw0, "+", " ")
+    let raw = pct_decode(replaced)
+    let q = RestQuery {
+        select: .All,
+        filters: [],
+        order: [],
+        limit: .None,
+        offset: 0,
+        on_conflict: [],
+    }
+    for pair in std.text.split(raw, "&") {
+        if pair.len() == 0u64 { continue }
+        let owned = pair.clone()
+        let kv = try {
+            std.text.split_once(owned, "=")?
+        } catch {
+            std.NotFound {} => std.text.Pair { before: owned, after: "" }
+        }
+        let key = kv.before.clone()
+        let value = kv.after.clone()
+        if key == "select" {
+            let v = std.text.trim(value)
+            if v.len() == 0u64 {
+                q.select = .Count
+            } else if v != "*" {
+                let cols: Vec<str> = []
+                for c in std.text.split(v, ",") {
+                    cols.push(std.text.trim(c).clone())
+                }
+                q.select = .Cols(cols)
+            }
+        } else if key == "limit" {
+            let n: Option<i64> = try { .Some(std.num.parse_i64(value)?) } catch { _ => .None }
+            q.limit = n
+        } else if key == "offset" {
+            let n = try { std.num.parse_i64(value)? } catch { _ => 0 }
+            q.offset = n
+        } else if key == "order" {
+            for spec in std.text.split(value, ",") {
+                let parts = std.text.split(std.text.trim(spec), ".")
+                if parts.len() > 0u64 && parts[0].len() > 0u64 {
+                    let desc = parts.len() > 1u64 && parts[1] == "desc"
+                    q.order.push(Order { col: parts[0].clone(), desc })
+                }
+            }
+        } else if key == "on_conflict" {
+            for c in std.text.split(value, ",") {
+                q.on_conflict.push(std.text.trim(c).clone())
+            }
+        } else if key == "apikey" || key == "columns" {
+            ()
+        } else if key == "or" || key == "and" || key == "not" {
+            q.filters.push(parse_filter(value)?)
+        } else {
+            let (op, val) = parse_op(value)?
+            q.filters.push(.Cond { f: Filter { col: key.clone(), op, val } })
+        }
+    }
+    q
+}
+
+priv fn like_pattern(s: str) -> str {
+    std.text.replace(std.text.replace(s, "*", "%"), "?", "_")
+}
+
+pub fn render_cond(mut w: WhereBuilder, f: Filter) fails { ApiError } {
+    let col = f.col
+    let op = f.op
+    let val = f.val
+    if op is .Is {
+        match val {
+            .Null => w.sql.push("${col} IS NULL"),
+            .Bool(b) => w.sql.push("${col} = ${if b { "1" } else { "0" }}"),
+            .Str(s) => w.sql.push("${col} IS ${s}"),
+            .List { .. } => w.sql.push("1 = 0"),
+        }
+        return
+    }
+    if op is .In {
+        match val {
+            .List(items) => {
+                if items.len() == 0u64 {
+                    w.sql.push("1 = 0")
+                } else {
+                    w.sql.push("${col} IN (")
+                    let first = true
+                    for raw_item in items {
+                        let item = raw_item.clone()
+                        if !first { w.sql.push(", ") }
+                        first = false
+                        w.sql.push("?")
+                        w.params.push(.Text(std.bytes.of_str(item)))
+                    }
+                    w.sql.push(")")
+                }
+            },
+            .Null => w.sql.push("${col} IN (NULL)"),
+            .Bool(b) => w.sql.push("${col} IN (${if b { "1" } else { "0" }})"),
+            .Str(s) => {
+                w.sql.push("${col} IN (?)")
+                w.params.push(.Text(std.bytes.of_str(s)))
+            },
+        }
+        return
+    }
+    let cmp = match op {
+        .Eq => "=",
+        .Neq => "<>",
+        .Gt => ">",
+        .Gte => ">=",
+        .Lt => "<",
+        .Lte => "<=",
+        .Like | .ILike => "LIKE",
+        _ => "=",
+    }
+    if val is .Null {
+        if op is .Eq {
+            w.sql.push("${col} IS NULL")
+        } else if op is .Neq {
+            w.sql.push("${col} IS NOT NULL")
+        } else {
+            w.sql.push("${col} ${cmp} NULL")
+        }
+        return
+    }
+    w.sql.push("${col} ${cmp} ")
+    if op is .Like || op is .ILike {
+        if val is .Str(s) {
+            w.sql.push("? COLLATE NOCASE")
+            w.params.push(.Text(std.bytes.of_str(like_pattern(s))))
+        } else {
+            w.sql.push("NULL")
+        }
+    } else {
+        match val {
+            .Str(s) => {
+                w.sql.push("?")
+                w.params.push(.Text(std.bytes.of_str(s)))
+            },
+            .Bool(b) => w.sql.push("${if b { "1" } else { "0" }}"),
+            .Null => w.sql.push("NULL"),
+            .List { .. } => w.sql.push("NULL"),
+        }
+    }
+}
+
+pub fn render_expr(mut w: WhereBuilder, e: FilterExpr, def: TableDef) fails { ApiError } {
+    match e {
+        .Cond { f } => {
+            let valid = is_pk(def, f.col) || (col_type(def, f.col) is .Some)
+            if !valid { fail bad_filter("unknown column") }
+            render_cond(mut w, f)?
+        },
+        .And { items } => {
+            w.sql.push("(")
+            let first = true
+            for item in items {
+                if !first { w.sql.push(" AND ") }
+                first = false
+                render_expr(mut w, item, def)?
+            }
+            w.sql.push(")")
+        },
+        .Or { items } => {
+            w.sql.push("(")
+            let first = true
+            for item in items {
+                if !first { w.sql.push(" OR ") }
+                first = false
+                render_expr(mut w, item, def)?
+            }
+            w.sql.push(")")
+        },
+        .Not { inner } => {
+            w.sql.push("NOT (")
+            render_expr(mut w, inner, def)?
+            w.sql.push(")")
+        },
+    }
+}
+
+pub fn render_filters(def: TableDef, q: RestQuery, ctx: AuthCtx) -> WhereBuilder fails { ApiError } {
+    let w = WhereBuilder { sql: "", params: [] }
+    if q.filters.len() == 0u64 {
+        w.sql.push("1 = 1")
+    } else {
+        w.sql.push("(")
+        let first = true
+        for f in q.filters {
+            if !first { w.sql.push(" AND ") }
+            first = false
+            try { render_expr(mut w, f, def)? } catch { e => fail e }
+        }
+        w.sql.push(")")
+    }
+    if def.user_scoped {
+        match ctx {
+            .User(uid) => {
+                w.sql.push(" AND user_id = ?")
+                w.params.push(.Text(std.bytes.of_str(uid)))
+            },
+            .Admin => (),
+            .Anon => fail ApiError.auth(401u16, "not_authenticated", "Not authenticated"),
+        }
+    }
+    w
+}
+
+pub fn select_columns(def: TableDef, spec: SelectSpec) -> Vec<str> fails { ApiError } {
+    match spec {
+        .All => {
+            let out: Vec<str> = []
+            for c in def.columns { out.push(c.name.clone()) }
+            out
+        },
+        .Count => [],
+        .Cols(cols) => {
+            let out: Vec<str> = []
+            for c in cols {
+                if col_type(def, c) is .None {
+                    fail bad_filter("unknown column in select")
+                }
+                out.push(c.clone())
+            }
+            out
+        },
+    }
+}
+
+pub fn render_order(def: TableDef, order: Vec<Order>) -> str fails { ApiError } {
+    if order.len() == 0u64 { return "" }
+    let parts: Vec<str> = []
+    for o in order {
+        if !is_pk(def, o.col) && (col_type(def, o.col) is .None) {
+            fail bad_filter("unknown column in order")
+        }
+        parts.push("${o.col} ${if o.desc { "DESC" } else { "ASC" }}")
+    }
+    " ORDER BY ${std.text.join(parts, ", ")}"
+}
+
+pub fn body_to_sql(v: std.json.Value, ty: ColType) -> bsqlite.OwnedVal fails { ApiError } {
+    match ty {
+        .Json => {
+            if v is .Null { .Null } else { .Text(std.bytes.of_str(std.json.Value.encode(v))) }
+        },
+        .Int | .BigInt => {
+            match v {
+                .Null => .Null,
+                .Number { value } => {
+                    let n = try {
+                        std.num.parse_i64(value.text)?
+                    } catch {
+                        _ => fail ApiError.pgrst(400u16, "PGRST102", "invalid integer")
+                    }
+                    .Int(n)
+                },
+                .Str { value } => {
+                    let n = try { std.num.parse_i64(value)? } catch { _ => return .Null }
+                    .Int(n)
+                },
+                .Bool { value } => .Int(if value { 1 } else { 0 }),
+                _ => .Text(std.bytes.of_str(std.json.Value.encode(v))),
+            }
+        },
+        .Bool => {
+            match v {
+                .Null => .Null,
+                .Bool { value } => .Int(if value { 1 } else { 0 }),
+                .Number { value } => {
+                    let n = try { std.num.parse_i64(value.text)? } catch { _ => 0 }
+                    .Int(if n != 0 { 1 } else { 0 })
+                },
+                _ => .Text(std.bytes.of_str(std.json.Value.encode(v))),
+            }
+        },
+        .Text | .Timestamp => {
+            match v {
+                .Null => .Null,
+                .Str { value } => .Text(std.bytes.of_str(value)),
+                _ => .Text(std.bytes.of_str(std.json.Value.encode(v))),
+            }
+        },
+    }
+}

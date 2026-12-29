@@ -1,0 +1,206 @@
+namespace readest_backend
+
+priv fn rpc_cfg(path: str) -> Config {
+    Config {
+        bind_addr: "0.0.0.0",
+        port: 54321u16,
+        db_path: path.clone(),
+        storage_path: "/tmp/readest-blood-rpc-storage",
+        jwt_secret: "test-secret-for-blood-backend-32bytes",
+        access_token_ttl_secs: 3600,
+        refresh_token_ttl_secs: 2592000,
+        single_user: false,
+        allowed_origins: "",
+    }
+}
+
+priv fn rpc_clean(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove(path)? } catch { _ => () }
+    let _ = try { std.sys.Fs.remove("${path}-wal")? } catch { _ => () }
+    let _ = try { std.sys.Fs.remove("${path}-shm")? } catch { _ => () }
+}
+
+priv fn rpc_json_of(res: http.Response) -> std.json.Value fails { std.json.Bad, std.Malformed } {
+    match res.body {
+        .Text(t) => std.json.Value.parse(t)?,
+        _ => fail std.Malformed { at: 0u64 },
+    }
+}
+
+priv fn rpc_signup_token(email: str) -> str needs { http.App } fails { std.json.Bad, std.Malformed } {
+    let body = "{\"email\":\"${email}\",\"password\":\"secret123\"}"
+    let res = http.call(.Post, "/auth/v1/signup", "", body)
+    assert res.status == 200u16
+    obj_str(rpc_json_of(res)?, "access_token")
+}
+
+priv fn rpc_user_id(token: str) -> str needs { http.App } fails { std.json.Bad, std.Malformed } {
+    let res = http.call(.Get, "/auth/v1/user", "Authorization: Bearer ${token}")
+    assert res.status == 200u16
+    obj_str(rpc_json_of(res)?, "id")
+}
+
+test "rpc replica keys list create forget" {
+    let path = "/tmp/readest-blood-rpc1.db"
+    provide { std.sys.Host, ReadestApi(rpc_cfg(path)) } {
+        rpc_clean(path)
+        let token = rpc_signup_token("rpc1@example.com")?
+        let auth = "Authorization: Bearer ${token}"
+        let anon = http.call(.Post, "/rest/v1/rpc/replica_keys_list", "", "{}")
+        assert anon.status == 401u16
+        let empty = http.call(.Post, "/rest/v1/rpc/replica_keys_list", auth, "{}")
+        assert empty.status == 200u16
+        let empty_v = rpc_json_of(empty)?
+        match empty_v {
+            .List { items } => assert items.len() == 0u64,
+            _ => assert false,
+        }
+        let bad = http.call(.Post, "/rest/v1/rpc/replica_keys_create", auth, "{\"p_alg\":\"md5\"}")
+        assert bad.status == 422u16
+        let created = http.call(.Post, "/rest/v1/rpc/replica_keys_create", auth, "{\"p_alg\":\"pbkdf2-600k-sha256\"}")
+        assert created.status == 200u16
+        let key = rpc_json_of(created)?
+        assert obj_str(key, "alg") == "pbkdf2-600k-sha256"
+        assert obj_str(key, "salt_b64").len() > 0u64
+        let listed = http.call(.Post, "/rest/v1/rpc/replica_keys_list", auth, "{}")
+        let list_v = rpc_json_of(listed)?
+        match list_v {
+            .List { items } => assert items.len() == 1u64,
+            _ => assert false,
+        }
+        let forgot = http.call(.Post, "/rest/v1/rpc/replica_keys_forget", auth, "{}")
+        assert forgot.status == 204u16
+        let after = http.call(.Post, "/rest/v1/rpc/replica_keys_list", auth, "{}")
+        let after_v = rpc_json_of(after)?
+        match after_v {
+            .List { items } => assert items.len() == 0u64,
+            _ => assert false,
+        }
+    }
+}
+
+test "rpc upsert stat pages longer duration wins" {
+    let path = "/tmp/readest-blood-rpc2.db"
+    provide { std.sys.Host, ReadestApi(rpc_cfg(path)) } {
+        rpc_clean(path)
+        let token = rpc_signup_token("rpc2@example.com")?
+        let auth = "Authorization: Bearer ${token}"
+        let first = "{\"p_rows\":[{\"book_hash\":\"h1\",\"page\":3,\"start_time\":100,\"duration\":10,\"total_pages\":100}]}"
+        let r1 = http.call(.Post, "/rest/v1/rpc/upsert_stat_pages", auth, first)
+        assert r1.status == 200u16
+        let shorter = "{\"p_rows\":[{\"book_hash\":\"h1\",\"page\":3,\"start_time\":100,\"duration\":5,\"total_pages\":100}]}"
+        let r2 = http.call(.Post, "/rest/v1/rpc/upsert_stat_pages", auth, shorter)
+        assert r2.status == 200u16
+        let longer = "{\"p_rows\":[{\"book_hash\":\"h1\",\"page\":3,\"start_time\":100,\"duration\":30,\"total_pages\":100}]}"
+        let r3 = http.call(.Post, "/rest/v1/rpc/upsert_stat_pages", auth, longer)
+        assert r3.status == 200u16
+        let rows = http.call(.Get, "/rest/v1/stat_pages?book_hash=eq.h1", auth)
+        let rows_v = rpc_json_of(rows)?
+        match rows_v {
+            .List { items } => {
+                assert items.len() == 1u64
+                let duration = obj_get(items[0], "duration")
+                match duration {
+                    .Number { value } => assert value.text == "30",
+                    _ => assert false,
+                }
+            },
+            _ => assert false,
+        }
+        let unknown = http.call(.Post, "/rest/v1/rpc/no_such_function", auth, "{}")
+        assert unknown.status == 404u16
+    }
+}
+
+test "rpc crdt merge replica field level LWW" {
+    let path = "/tmp/readest-blood-rpc3.db"
+    provide { std.sys.Host, ReadestApi(rpc_cfg(path)) } {
+        rpc_clean(path)
+        let token = rpc_signup_token("rpc3@example.com")?
+        let auth = "Authorization: Bearer ${token}"
+        let uid = rpc_user_id(token)?
+        let first = "{\"p_user_id\":\"${uid}\",\"p_kind\":\"book\",\"p_replica_id\":\"r1\",\"p_fields_jsonb\":{\"title\":{\"t\":\"2026-01-01T00:00:00Z\",\"s\":\"1\",\"v\":\"Alpha\"}},\"p_updated_at_ts\":\"2026-01-01T00:00:00Z\",\"p_schema_version\":1}"
+        let m1 = http.call(.Post, "/rest/v1/rpc/crdt_merge_replica", auth, first)
+        assert m1.status == 200u16
+        let second = "{\"p_user_id\":\"${uid}\",\"p_kind\":\"book\",\"p_replica_id\":\"r1\",\"p_fields_jsonb\":{\"title\":{\"t\":\"2026-01-02T00:00:00Z\",\"s\":\"1\",\"v\":\"Beta\"},\"notes\":{\"t\":\"2026-01-02T00:00:00Z\",\"s\":\"1\",\"v\":\"Hi\"}},\"p_updated_at_ts\":\"2026-01-02T00:00:00Z\",\"p_schema_version\":1}"
+        let m2 = http.call(.Post, "/rest/v1/rpc/crdt_merge_replica", auth, second)
+        assert m2.status == 200u16
+        let merged = rpc_json_of(m2)?
+        let fields = obj_get(merged, "fields_jsonb")
+        assert obj_str(obj_get(fields, "title"), "v") == "Beta"
+        assert obj_str(obj_get(fields, "notes"), "v") == "Hi"
+        assert obj_str(merged, "updated_at_ts") == "2026-01-02T00:00:00Z"
+        let forbidden = "{\"p_user_id\":\"someone-else\",\"p_kind\":\"book\",\"p_replica_id\":\"r1\",\"p_fields_jsonb\":{}}"
+        let m3 = http.call(.Post, "/rest/v1/rpc/crdt_merge_replica", auth, forbidden)
+        assert m3.status == 403u16
+    }
+}
+
+test "rpc inbox claim renew complete fail" {
+    let path = "/tmp/readest-blood-rpc4.db"
+    provide { std.sys.Host, ReadestApi(rpc_cfg(path)) } {
+        rpc_clean(path)
+        let token = rpc_signup_token("rpc4@example.com")?
+        let auth = "Authorization: Bearer ${token}"
+        let row1 = "{\"id\":\"inbox-1\",\"kind\":\"web\",\"source\":\"send\",\"status\":\"pending\"}"
+        let ins1 = http.call(.Post, "/rest/v1/send_inbox", auth, row1)
+        assert ins1.status == 201u16
+        let claim = http.call(.Post, "/rest/v1/rpc/claim_inbox_item", auth, "{\"p_device\":\"devA\"}")
+        assert claim.status == 200u16
+        let claimed = rpc_json_of(claim)?
+        assert obj_str(claimed, "id") == "inbox-1"
+        assert obj_str(claimed, "claimed_by") == "devA"
+        assert obj_str(claimed, "status") == "claimed"
+        let renewed = http.call(.Post, "/rest/v1/rpc/renew_inbox_claim", auth, "{\"p_id\":\"inbox-1\",\"p_device\":\"devA\"}")
+        assert renewed.status == 200u16
+        assert rpc_json_of(renewed)? is .Bool { value: true }
+        let completed = http.call(.Post, "/rest/v1/rpc/complete_inbox_item", auth, "{\"p_id\":\"inbox-1\",\"p_device\":\"devA\"}")
+        assert completed.status == 200u16
+        assert rpc_json_of(completed)? is .Bool { value: true }
+        let row2 = "{\"id\":\"inbox-2\",\"kind\":\"web\",\"source\":\"send\",\"status\":\"pending\"}"
+        let ins2 = http.call(.Post, "/rest/v1/send_inbox", auth, row2)
+        assert ins2.status == 201u16
+        let claim2 = http.call(.Post, "/rest/v1/rpc/claim_inbox_item", auth, "{\"p_device\":\"devA\"}")
+        assert claim2.status == 200u16
+        let failed = http.call(.Post, "/rest/v1/rpc/fail_inbox_item", auth, "{\"p_id\":\"inbox-2\",\"p_device\":\"devA\",\"p_error\":\"boom\"}")
+        assert failed.status == 200u16
+        assert rpc_json_of(failed)? is .Bool { value: true }
+        let check = http.call(.Get, "/rest/v1/send_inbox?id=eq.inbox-2", auth)
+        let rows = rpc_json_of(check)?
+        match rows {
+            .List { items } => {
+                assert obj_str(items[0], "status") == "pending"
+                assert obj_str(items[0], "error") == "boom"
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "rpc increment book share download anon" {
+    let path = "/tmp/readest-blood-rpc5.db"
+    provide { std.sys.Host, ReadestApi(rpc_cfg(path)) } {
+        rpc_clean(path)
+        let token = rpc_signup_token("rpc5@example.com")?
+        let auth = "Authorization: Bearer ${token}"
+        let share = "{\"id\":\"share-1\",\"token_hash\":\"tokhash\",\"token\":\"tok\",\"user_id\":\"u1\",\"book_hash\":\"bh\",\"book_title\":\"Book\",\"book_format\":\"epub\",\"expires_at\":\"2999-01-01T00:00:00Z\"}"
+        let ins = http.call(.Post, "/rest/v1/book_shares", auth, share)
+        assert ins.status == 201u16
+        let anon_bump = http.call(.Post, "/rest/v1/rpc/increment_book_share_download", "", "{\"p_token_hash\":\"tokhash\",\"p_now\":\"2026-01-01T00:00:00Z\"}")
+        assert anon_bump.status == 401u16
+        let bump = http.call(.Post, "/rest/v1/rpc/increment_book_share_download", auth, "{\"p_token_hash\":\"tokhash\",\"p_now\":\"2026-01-01T00:00:00Z\"}")
+        assert bump.status == 204u16
+        let check = http.call(.Get, "/rest/v1/book_shares?token_hash=eq.tokhash", auth)
+        let rows = rpc_json_of(check)?
+        match rows {
+            .List { items } => {
+                let count = obj_get(items[0], "download_count")
+                match count {
+                    .Number { value } => assert value.text == "1",
+                    _ => assert false,
+                }
+            },
+            _ => assert false,
+        }
+    }
+}

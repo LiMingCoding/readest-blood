@@ -1,0 +1,91 @@
+namespace readest_backend
+
+pub struct Config {
+    pub bind_addr: str = "0.0.0.0"
+    pub port: u16 = 54321u16
+    pub db_path: str = "./data/readest.db"
+    pub storage_path: str = "./data/storage"
+    pub jwt_secret: str = ""
+    pub access_token_ttl_secs: i64 = 3600
+    pub refresh_token_ttl_secs: i64 = 2592000
+    pub single_user: bool = false
+    pub allowed_origins: str = ""
+}
+
+pub enum ConfigError {
+    MissingSecret
+    WeakSecret
+    BadPort
+    BadTtl
+}
+
+priv fn env_or(key: str, fallback: str) -> str needs { std.sys.Env } {
+    try {
+        std.os.env(key)?
+    } catch {
+        NotFound {} => fallback
+    }
+}
+
+pub fn Config.from_env() -> Config needs { std.sys.Env } fails { ConfigError } {
+    let secret = env_or("JWT_SECRET", "")
+    if secret.len() == 0u64 {
+        fail ConfigError.MissingSecret
+    }
+    if secret == "readest-dev-secret-change-me" {
+        fail ConfigError.WeakSecret
+    }
+    let port_raw = env_or("READEST_PORT", "54321")
+    let port = try {
+        std.num.parse_u16(port_raw)?
+    } catch {
+        std.Malformed {} => fail ConfigError.BadPort,
+        std.Overflow {} => fail ConfigError.BadPort,
+    }
+    let access_raw = env_or("ACCESS_TOKEN_TTL", "3600")
+    let access_ttl = try {
+        std.num.parse_i64(access_raw)?
+    } catch {
+        std.Malformed {} => fail ConfigError.BadTtl,
+        std.Overflow {} => fail ConfigError.BadTtl,
+    }
+    let refresh_raw = env_or("REFRESH_TOKEN_TTL", "2592000")
+    let refresh_ttl = try {
+        std.num.parse_i64(refresh_raw)?
+    } catch {
+        std.Malformed {} => fail ConfigError.BadTtl,
+        std.Overflow {} => fail ConfigError.BadTtl,
+    }
+    let single = env_or("SINGLE_USER", "false") == "true"
+    Config {
+        bind_addr: env_or("READEST_BIND", "0.0.0.0"),
+        port,
+        db_path: env_or("READEST_DB_PATH", "./data/readest.db"),
+        storage_path: env_or("READEST_STORAGE_PATH", "./data/storage"),
+        jwt_secret: secret,
+        access_token_ttl_secs: access_ttl,
+        refresh_token_ttl_secs: refresh_ttl,
+        single_user: single,
+        allowed_origins: env_or("ALLOWED_ORIGINS", ""),
+    }
+}
+
+pub fn Config.cors_config(c: Config) -> http.CorsConfig {
+    let origins: Vec<str> = []
+    if c.allowed_origins.len() > 0u64 {
+        let parts = c.allowed_origins.split(",")
+        for part in parts {
+            let trimmed = part.trim()
+            if trimmed.len() > 0u64 {
+                origins.push(trimmed.clone())
+            }
+        }
+    }
+    http.CorsConfig {
+        allow_origins: origins,
+        allow_methods: "GET, POST, PUT, PATCH, DELETE, OPTIONS",
+        allow_headers: "authorization, apikey, content-type, prefer, range, x-client-info, x-upsert",
+        allow_credentials: false,
+        max_age_secs: .Some(86400u64),
+    }
+}

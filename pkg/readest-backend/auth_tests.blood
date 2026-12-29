@@ -1,0 +1,104 @@
+namespace readest_backend
+
+priv fn test_cfg(path: str) -> Config {
+    Config {
+        bind_addr: "0.0.0.0",
+        port: 54321u16,
+        db_path: path.clone(),
+        storage_path: "/tmp/readest-blood-storage",
+        jwt_secret: "test-secret-for-blood-backend-32bytes",
+        access_token_ttl_secs: 3600,
+        refresh_token_ttl_secs: 2592000,
+        single_user: true,
+        allowed_origins: "",
+    }
+}
+
+priv fn clean_test_db(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove(path)? } catch { _ => () }
+    let _ = try { std.sys.Fs.remove("${path}-wal")? } catch { _ => () }
+    let _ = try { std.sys.Fs.remove("${path}-shm")? } catch { _ => () }
+}
+
+priv fn body_json(res: http.Response) -> std.json.Value fails { std.json.Bad, std.Malformed } {
+    match res.body {
+        .Text(t) => std.json.Value.parse(t)?,
+        _ => fail std.Malformed { at: 0u64 },
+    }
+}
+
+test "health returns ok" {
+    let path = "/tmp/readest-blood-health.db"
+    provide { std.sys.Host, ReadestApi(test_cfg(path)) } {
+        clean_test_db(path)
+        let res = http.call(.Get, "/auth/v1/health")
+        assert res.status == 200u16
+        assert res.content_type == "application/json"
+    }
+}
+
+test "local session creates local user and issues tokens" {
+    let path = "/tmp/readest-blood-local.db"
+    provide { std.sys.Host, ReadestApi(test_cfg(path)) } {
+        clean_test_db(path)
+        let res = http.call(.Post, "/auth/v1/local")
+        assert res.status == 200u16
+        let body = body_json(res)?
+        assert obj_str(body, "access_token").len() > 20u64
+        assert obj_str(body, "refresh_token").len() > 20u64
+        let user = obj_get(body, "user")
+        assert obj_str(user, "id") == "00000000-0000-0000-0000-000000000001"
+        assert obj_str(user, "email") == "local@localhost"
+    }
+}
+
+test "signup token user logout roundtrip" {
+    let path = "/tmp/readest-blood-signup.db"
+    provide { std.sys.Host, ReadestApi(test_cfg(path)) } {
+        clean_test_db(path)
+        let res = http.call(.Post, "/auth/v1/signup", "", "{\"email\":\"Ada@Example.com\",\"password\":\"secret123\"}")
+        assert res.status == 200u16
+        let body = body_json(res)?
+        let token = obj_str(body, "access_token")
+        assert token.len() > 20u64
+        let refresh = obj_str(body, "refresh_token")
+        let me = http.call(.Get, "/auth/v1/user", "Authorization: Bearer ${token}")
+        assert me.status == 200u16
+        let me_body = body_json(me)?
+        assert obj_str(me_body, "email") == "ada@example.com"
+        let no_auth = http.call(.Get, "/auth/v1/user")
+        assert no_auth.status == 401u16
+        let out = http.call(.Post, "/auth/v1/logout", "Authorization: Bearer ${token}")
+        assert out.status == 204u16
+        let login = http.call(.Post, "/auth/v1/token?grant_type=password", "", "{\"email\":\"ada@example.com\",\"password\":\"secret123\"}")
+        assert login.status == 200u16
+        let bad = http.call(.Post, "/auth/v1/token?grant_type=password", "", "{\"email\":\"ada@example.com\",\"password\":\"wrong\"}")
+        assert bad.status == 400u16
+        let renewed = http.call(.Post, "/auth/v1/token?grant_type=refresh_token", "", "{\"refresh_token\":\"${refresh}\"}")
+        assert renewed.status == 200u16
+        let dup = http.call(.Post, "/auth/v1/signup", "", "{\"email\":\"ada@example.com\",\"password\":\"secret123\"}")
+        assert dup.status == 400u16
+    }
+}
+
+test "cors preflight returns allow headers" {
+    let path = "/tmp/readest-blood-cors.db"
+    let base = test_cfg(path)
+    let cfg = Config {
+        bind_addr: base.bind_addr,
+        port: base.port,
+        db_path: base.db_path,
+        storage_path: base.storage_path,
+        jwt_secret: base.jwt_secret,
+        access_token_ttl_secs: base.access_token_ttl_secs,
+        refresh_token_ttl_secs: base.refresh_token_ttl_secs,
+        single_user: base.single_user,
+        allowed_origins: "https://app.readest.com",
+    }
+    provide { std.sys.Host, ReadestApi(cfg) } {
+        clean_test_db(path)
+        let res = http.call(.Options, "/auth/v1/health", "Origin: https://app.readest.com")
+        assert res.status == 204u16
+        assert res.headers.contains("Access-Control-Allow-Origin: https://app.readest.com")
+    }
+}

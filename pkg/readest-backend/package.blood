@@ -1,0 +1,11 @@
+Package {
+    name: "readest_backend"
+    version: "0.1.0"
+    entry: "readest_backend.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "bsqlite", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "jwt" }
+    ]
+}

@@ -1,0 +1,192 @@
+namespace readest_backend
+
+const LOCAL_USER_ID: str = "00000000-0000-0000-0000-000000000001"
+const LOCAL_USER_EMAIL: str = "local@localhost"
+
+pub fn handle_health() -> http.Response {
+    let obj = std.json.object()
+    obj.push("name", .Str { value: "readest-auth" })
+    obj.push("status", .Str { value: "ok" })
+    http.Response.json(200u16, obj.finish())
+}
+
+priv fn internal() -> ApiError {
+    ApiError.pgrst(500u16, "XX000", "Internal Server Error")
+}
+
+priv fn ensure_local_user(mut db: bsqlite.Database) needs { std.sys.Fs, std.sys.Clock } fails { ApiError } {
+    let res = try {
+        exec_sql(mut db,
+            "INSERT OR IGNORE INTO users (id, email, password_hash, email_confirmed_at, confirmed_at, last_sign_in_at, app_metadata, user_metadata, created_at, updated_at) VALUES (?, ?, '', ?, ?, ?, ?, '{}', ?, ?)",
+            [
+                .Text(std.bytes.of_str(LOCAL_USER_ID)),
+                .Text(std.bytes.of_str(LOCAL_USER_EMAIL)),
+                .Text(std.bytes.of_str(now_iso())),
+                .Text(std.bytes.of_str(now_iso())),
+                .Text(std.bytes.of_str(now_iso())),
+                .Text(std.bytes.of_str("{\"provider\":\"local\",\"providers\":[\"local\"]}")),
+                .Text(std.bytes.of_str(now_iso())),
+                .Text(std.bytes.of_str(now_iso())),
+            ],
+        )?
+    } catch {
+        _ => fail internal()
+    }
+    ignore_i64(res)
+}
+
+priv fn ignore_i64(_n: i64) {}
+
+priv fn token_response(mut db: bsqlite.Database, cfg: Config, user_id: str, email: str) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ApiError } {
+    let session_id = try {
+        std.Uuid.v4()?.text()
+    } catch {
+        _ => fail internal()
+    }
+    let access = sign_jwt(make_claims(user_id, .Some(email.clone()), session_id, cfg.access_token_ttl_secs, "access"), cfg.jwt_secret)
+    let refresh = sign_jwt(make_claims(user_id, .None, session_id, cfg.refresh_token_ttl_secs, "refresh"), cfg.jwt_secret)
+    let user = fetch_user_json(mut db, user_id)?
+    let obj = std.json.object()
+    obj.push("access_token", .Str { value: access })
+    obj.push("token_type", .Str { value: "bearer" })
+    obj.push("expires_in", std.json.Value.from_i64(cfg.access_token_ttl_secs))
+    obj.push("expires_at", std.json.Value.from_i64(now_secs() + cfg.access_token_ttl_secs))
+    obj.push("refresh_token", .Str { value: refresh })
+    obj.push("user", user)
+    http.Response.json(200u16, obj.finish())
+}
+
+pub fn handle_local(mut db: bsqlite.Database, cfg: Config) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ApiError } {
+    if !cfg.single_user {
+        fail ApiError.auth(403u16, "disabled", "single-user mode is disabled")
+    }
+    ensure_local_user(mut db)?
+    token_response(mut db, cfg, LOCAL_USER_ID, LOCAL_USER_EMAIL)?
+}
+
+pub fn handle_signup(mut db: bsqlite.Database, cfg: Config, req: http.Request) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ApiError } {
+    let body = parse_body(req)?
+    let email = std.text.lower(std.text.trim(obj_str(body, "email")))
+    let password = obj_str(body, "password")
+    if email.len() == 0u64 || password.len() < 6u64 {
+        fail ApiError.auth(400u16, "validation_failed", "email and a password of at least 6 characters are required")
+    }
+    let existing = try {
+        query_json(mut db, "SELECT id FROM users WHERE email = ?", [.Text(std.bytes.of_str(email))])?
+    } catch {
+        _ => fail internal()
+    }
+    if existing is .List { items } && items.len() > 0u64 {
+        fail ApiError.auth(400u16, "user_already_exists", "A user with this email address has already been registered")
+    }
+    let hash = try {
+        hash_password(password)?
+    } catch {
+        _ => fail internal()
+    }
+    let id = try {
+        std.Uuid.v4()?.text()
+    } catch {
+        _ => fail internal()
+    }
+    let now = now_iso()
+    let data = obj_get(body, "data")
+    let user_meta = if data is .Object { .. } { std.json.Value.encode(data) } else { "{}" }
+    let res = try {
+        exec_sql(mut db,
+            "INSERT INTO users (id, email, password_hash, email_confirmed_at, confirmed_at, last_sign_in_at, app_metadata, user_metadata, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                .Text(std.bytes.of_str(id.clone())),
+                .Text(std.bytes.of_str(email.clone())),
+                .Text(std.bytes.of_str(hash)),
+                .Text(std.bytes.of_str(now.clone())),
+                .Text(std.bytes.of_str(now.clone())),
+                .Text(std.bytes.of_str(now.clone())),
+                .Text(std.bytes.of_str("{\"provider\":\"email\",\"providers\":[\"email\"]}")),
+                .Text(std.bytes.of_str(user_meta)),
+                .Text(std.bytes.of_str(now.clone())),
+                .Text(std.bytes.of_str(now)),
+            ],
+        )?
+    } catch {
+        _ => fail internal()
+    }
+    ignore_i64(res)
+    token_response(mut db, cfg, id, email)?
+}
+
+pub fn handle_token(mut db: bsqlite.Database, cfg: Config, req: http.Request) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ApiError } {
+    let grant = query_param(req, "grant_type")
+    let body = parse_body(req)?
+    if grant == "password" {
+        let email = std.text.lower(std.text.trim(obj_str(body, "email")))
+        let password = obj_str(body, "password")
+        let rows = try {
+            query_json(mut db, "SELECT id, email, password_hash FROM users WHERE email = ?", [.Text(std.bytes.of_str(email))])?
+        } catch {
+            _ => fail internal()
+        }
+        let row: std.json.Value = if rows is .List { items } && items.len() > 0u64 { items[0].clone() } else { .Null }
+        if !(row is .Object { .. }) {
+            fail ApiError.auth(400u16, "invalid_credentials", "Invalid login credentials")
+        }
+        let hash = obj_str(row, "password_hash")
+        if !verify_password(password, hash) {
+            fail ApiError.auth(400u16, "invalid_credentials", "Invalid login credentials")
+        }
+        let id = obj_str(row, "id")
+        let em = obj_str(row, "email")
+        let res = try {
+            exec_sql(mut db, "UPDATE users SET last_sign_in_at = ? WHERE id = ?", [.Text(std.bytes.of_str(now_iso())), .Text(std.bytes.of_str(id))])?
+        } catch {
+            _ => fail internal()
+        }
+        ignore_i64(res)
+        token_response(mut db, cfg, id, em)?
+    } else if grant == "refresh_token" {
+        let rt = obj_str(body, "refresh_token")
+        let claims = match claims_of(rt, cfg.jwt_secret) {
+            .Some(c) => c,
+            .None => fail ApiError.auth(400u16, "invalid_grant", "Invalid refresh token"),
+        }
+        if obj_str(claims, "token_type") != "refresh" {
+            fail ApiError.auth(400u16, "invalid_grant", "Invalid refresh token")
+        }
+        let sub = obj_str(claims, "sub")
+        if sub.len() == 0u64 {
+            fail ApiError.auth(401u16, "bad_jwt", "refresh token missing sub claim")
+        }
+        let rows = try {
+            query_json(mut db, "SELECT id, email FROM users WHERE id = ?", [.Text(std.bytes.of_str(sub))])?
+        } catch {
+            _ => fail internal()
+        }
+        if rows is .List { items } && items.len() > 0u64 {
+            let id = obj_str(items[0], "id")
+            let em = obj_str(items[0], "email")
+            token_response(mut db, cfg, id, em)?
+        } else {
+            fail ApiError.auth(400u16, "refresh_token_not_found", "Invalid Refresh Token: Refresh Token Not Found")
+        }
+    } else {
+        fail ApiError.auth(400u16, "unsupported_grant_type", "Unsupported grant type")
+    }
+}
+
+pub fn handle_user(mut db: bsqlite.Database, cfg: Config, req: http.Request) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock } fails { ApiError } {
+    let sub = require_auth(req, cfg)?
+    let user = fetch_user_json(mut db, sub)?
+    http.Response.json(200u16, user)
+}
+
+pub fn handle_logout(req: http.Request) -> http.Response fails { ApiError } {
+    if bearer_from(req) is .None {
+        fail ApiError.auth(401u16, "bad_jwt", "missing authorization header")
+    }
+    http.Response.empty(204u16)
+}

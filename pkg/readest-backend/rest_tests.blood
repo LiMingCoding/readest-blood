@@ -1,0 +1,140 @@
+namespace readest_backend
+
+priv fn rest_cfg(path: str) -> Config {
+    Config {
+        bind_addr: "0.0.0.0",
+        port: 54321u16,
+        db_path: path.clone(),
+        storage_path: "/tmp/readest-blood-storage",
+        jwt_secret: "test-secret-for-blood-backend-32bytes",
+        access_token_ttl_secs: 3600,
+        refresh_token_ttl_secs: 2592000,
+        single_user: false,
+        allowed_origins: "",
+    }
+}
+
+priv fn clean(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove(path)? } catch { _ => () }
+    let _ = try { std.sys.Fs.remove("${path}-wal")? } catch { _ => () }
+    let _ = try { std.sys.Fs.remove("${path}-shm")? } catch { _ => () }
+}
+
+priv fn json_of(res: http.Response) -> std.json.Value fails { std.json.Bad, std.Malformed } {
+    match res.body {
+        .Text(t) => std.json.Value.parse(t)?,
+        _ => fail std.Malformed { at: 0u64 },
+    }
+}
+
+priv fn list_items(move v: std.json.Value) -> buf<std.json.Value> fails { std.Malformed } {
+    match v {
+        .List { items } => items,
+        _ => fail std.Malformed { at: 0u64 },
+    }
+}
+
+priv fn signup_token(email: str) -> str needs { http.App } fails { std.json.Bad, std.Malformed } {
+    let body = "{\"email\":\"${email}\",\"password\":\"secret123\"}"
+    let res = http.call(.Post, "/auth/v1/signup", "", body)
+    assert res.status == 200u16
+    obj_str(json_of(res)?, "access_token")
+}
+
+test "rest books insert select patch delete user scoped" {
+    let path = "/tmp/readest-blood-rest1.db"
+    provide { std.sys.Host, ReadestApi(rest_cfg(path)) } {
+        clean(path)
+        let token = signup_token("rest1@example.com")?
+        let auth = "Authorization: Bearer ${token}"
+        let prefer = "Authorization: Bearer ${token}\r\nPrefer: return=representation"
+        let body = "{\"book_hash\":\"abc123\",\"title\":\"My Book\",\"page_count\":42}"
+        let created = http.call(.Post, "/rest/v1/books", prefer, body)
+        assert created.status == 201u16
+        let row = json_of(created)?
+        assert row is .List { .. }
+        let got = http.call(.Get, "/rest/v1/books?title=eq.My%20Book", auth)
+        std.sys.Stdio.eprintln("got=${got.status} body=${match got.body { .Text(t) => t, _ => "" }}")
+        assert got.status == 200u16
+        let list = json_of(got)?
+        let items = list_items(list)?
+        assert items.len() == 1u64
+        assert obj_str(items[0], "book_hash") == "abc123"
+        assert obj_str(items[0], "user_id").len() > 10u64
+        assert obj_str(items[0], "synced_at").len() > 10u64
+        let patched = http.call(.Patch, "/rest/v1/books?title=eq.My%20Book", prefer, "{\"title\":\"Renamed\"}")
+        assert patched.status == 200u16
+        let or_res = http.call(.Get, "/rest/v1/books?or=(title.eq.Renamed,title.eq.Other)", auth)
+        assert or_res.status == 200u16
+        let or_list = json_of(or_res)?
+        let items = list_items(or_list)?
+        assert items.len() == 1u64
+        assert obj_str(items[0], "title") == "Renamed"
+        let count = http.call(.Get, "/rest/v1/books?select=", "Authorization: Bearer ${token}\r\nPrefer: count=exact")
+        assert count.status == 200u16
+        std.sys.Stdio.eprintln("count status=${count.status} headers=${count.headers}")
+        assert count.headers.contains("Content-Range: 0-0/1")
+        let deleted = http.call(.Delete, "/rest/v1/books?title=eq.Renamed", auth)
+        assert deleted.status == 204u16
+        let empty = http.call(.Get, "/rest/v1/books", auth)
+        let empty_list = json_of(empty)?
+        let items = list_items(empty_list)?
+        assert items.len() == 0u64
+    }
+}
+
+test "rest upsert and cross user isolation" {
+    let path = "/tmp/readest-blood-rest2.db"
+    provide { std.sys.Host, ReadestApi(rest_cfg(path)) } {
+        clean(path)
+        let t1 = signup_token("u1@example.com")?
+        let t2 = signup_token("u2@example.com")?
+        let upsert_hdr = "Authorization: Bearer ${t1}\r\nPrefer: return=representation,resolution=merge-duplicates"
+        let first = http.call(.Post, "/rest/v1/books?on_conflict=user_id,book_hash", upsert_hdr, "{\"book_hash\":\"h1\",\"title\":\"First\"}")
+        assert first.status == 201u16
+        let second = http.call(.Post, "/rest/v1/books?on_conflict=user_id,book_hash", upsert_hdr, "{\"book_hash\":\"h1\",\"title\":\"Second\"}")
+        assert second.status == 201u16
+        let rows = json_of(second)?
+        let items = list_items(rows)?
+        assert items.len() == 1u64
+        assert obj_str(items[0], "title") == "Second"
+        let other = http.call(.Get, "/rest/v1/books", "Authorization: Bearer ${t2}")
+        assert other.status == 200u16
+        let other_list = json_of(other)?
+        let items = list_items(other_list)?
+        assert items.len() == 0u64
+        let anon = http.call(.Get, "/rest/v1/books")
+        assert anon.status == 401u16
+        let missing = http.call(.Get, "/rest/v1/not_a_table", "Authorization: Bearer ${t1}")
+        assert missing.status == 404u16
+    }
+}
+
+test "rest select order limit and range" {
+    let path = "/tmp/readest-blood-rest3.db"
+    provide { std.sys.Host, ReadestApi(rest_cfg(path)) } {
+        clean(path)
+        let token = signup_token("rest3@example.com")?
+        let auth = "Authorization: Bearer ${token}"
+        let rows = "[{\"book_hash\":\"a\",\"title\":\"Alpha\",\"page_count\":1},{\"book_hash\":\"b\",\"title\":\"Beta\",\"page_count\":2},{\"book_hash\":\"c\",\"title\":\"Gamma\",\"page_count\":3}]"
+        let ins = http.call(.Post, "/rest/v1/books", auth, rows)
+        assert ins.status == 201u16
+        let res = http.call(.Get, "/rest/v1/books?select=title,page_count&order=page_count.desc&limit=2", auth)
+        assert res.status == 200u16
+        let list = json_of(res)?
+        let items = list_items(list)?
+        assert items.len() == 2u64
+        assert obj_str(items[0], "title") == "Gamma"
+        assert obj_str(items[1], "title") == "Beta"
+        let ranged = http.call(.Get, "/rest/v1/books?select=title", "Authorization: Bearer ${token}\r\nRange: 1-1")
+        assert ranged.status == 200u16
+        let rlist = json_of(ranged)?
+        let ritems = list_items(rlist)?
+        assert ritems.len() == 1u64
+        assert obj_str(ritems[0], "title") == "Beta"
+        let single = http.call(.Get, "/rest/v1/books?book_hash=eq.b", "Authorization: Bearer ${token}\r\nAccept: application/vnd.pgrst.object+json")
+        assert single.status == 200u16
+        let sobj = json_of(single)?
+        assert obj_str(sobj, "title") == "Beta"
+    }
+}

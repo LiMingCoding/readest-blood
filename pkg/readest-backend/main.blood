@@ -1,0 +1,25 @@
+namespace readest_backend
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    let cfg = try {
+        Config.from_env()?
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("readest-blood: invalid configuration")
+            return 1u8
+        },
+    }
+    let _ = try { std.sys.Fs.make_dir_all(cfg.storage_path)? } catch { _ => () }
+    provide { std.sys.Host, ReadestApi(cfg) } {
+        let opts = http.ServeOptions { addr: http.ANY_ADDR }
+        try {
+            http.serve_with(cfg.port, opts, |_ms: u64| -> http.TickAction { .Continue })?
+        } catch {
+            err => {
+                std.sys.Stdio.eprintln("readest-blood: server failed")
+                return 1u8
+            },
+        }
+    }
+    0u8
+}

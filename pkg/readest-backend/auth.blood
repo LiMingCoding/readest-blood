@@ -1,0 +1,209 @@
+namespace readest_backend
+
+pub enum AuthCtx {
+    Anon
+    User(str)
+    Admin
+}
+
+pub fn b64url(bytes: [u8]) -> str {
+    std.enc.base64_str(bytes, .UrlNoPad)
+}
+
+pub fn sign_jwt(payload: std.json.Value, secret: str) -> str {
+    let head = b64url(std.bytes.of_str("{\"alg\":\"HS256\",\"typ\":\"JWT\"}").view_of())
+    let body = b64url(std.bytes.of_str(std.json.Value.encode(payload)).view_of())
+    let input = "${head}.${body}"
+    let mac = std.crypto.hmac_sha256(std.bytes.of_str(secret), std.bytes.of_str(input))
+    "${input}.${b64url(mac)}"
+}
+
+pub fn verify_jwt(token: str, secret: str) -> Option<std.json.Value> needs { std.sys.Clock } fails { std.json.Bad, std.Malformed } {
+    let parts = std.text.split(token, ".")
+    if parts.len() != 3u64 { return .None }
+    let head = try {
+        std.json.Value.parse_bytes(std.enc.base64_decode_vec(std.bytes.of_str(parts[0]).view_of(), .UrlNoPad)?)?
+    } catch {
+        std.Malformed {} => return .None,
+        std.json.Bad {} => return .None,
+    }
+    let alg = obj_str(head, "alg")
+    if alg != "HS256" { return .None }
+    let input = "${parts[0]}.${parts[1]}"
+    let mac = std.crypto.hmac_sha256(std.bytes.of_str(secret), std.bytes.of_str(input))
+    let sig = try {
+        std.enc.base64_decode_vec(std.bytes.of_str(parts[2]).view_of(), .UrlNoPad)?
+    } catch {
+        std.Malformed {} => return .None
+    }
+    if !std.crypto.ct_eq_fixed(mac, sig.view_of()) { return .None }
+    let payload = try {
+        std.json.Value.parse_bytes(std.enc.base64_decode_vec(std.bytes.of_str(parts[1]).view_of(), .UrlNoPad)?)?
+    } catch {
+        std.Malformed {} => return .None,
+        std.json.Bad {} => return .None,
+    }
+    if !(payload is .Object { .. }) { return .None }
+    let exp = obj_i64(payload, "exp")
+    if exp is .Some(t) {
+        if t <= now_secs() { return .None }
+    } else {
+        return .None
+    }
+    .Some(payload)
+}
+
+pub fn claims_of(token: str, secret: str) -> Option<std.json.Value> needs { std.sys.Clock } {
+    try {
+        verify_jwt(token, secret)?
+    } catch {
+        _ => .None
+    }
+}
+
+pub fn bearer_from(req: http.Request) -> Option<str> {
+    let auth = req.header("authorization") ?? ""
+    if std.text.starts_with(auth, "Bearer ") {
+        return .Some(std.text.trim(auth[7..]).clone())
+    }
+    let key = req.header("apikey") ?? ""
+    if key.len() > 0u64 {
+        return .Some(key.clone())
+    }
+    .None
+}
+
+pub fn auth_ctx(req: http.Request, cfg: Config) -> AuthCtx needs { std.sys.Clock } fails { ApiError } {
+    let token = match bearer_from(req) {
+        .Some(t) => t,
+        .None => return .Anon,
+    }
+    let claims = match claims_of(token, cfg.jwt_secret) {
+        .Some(c) => c,
+        .None => fail ApiError.auth(401u16, "bad_jwt", "invalid token"),
+    }
+    let role = obj_str(claims, "role")
+    if role == "service_role" { return .Admin }
+    if role == "anon" { return .Anon }
+    let sub = obj_str(claims, "sub")
+    if sub.len() == 0u64 {
+        fail ApiError.auth(401u16, "bad_jwt", "token missing sub claim")
+    }
+    .User(sub)
+}
+
+pub fn require_auth(req: http.Request, cfg: Config) -> str needs { std.sys.Clock } fails { ApiError } {
+    let ctx = auth_ctx(req, cfg)?
+    match ctx {
+        .User(sub) => sub,
+        .Admin => "",
+        .Anon => fail ApiError.auth(401u16, "bad_jwt", "missing authorization header"),
+    }
+}
+
+pub fn hash_password(password: str) -> str needs { std.sys.Random } fails { std.crypto.Argon2Error, std.os.Errno } {
+    let salt = std.sys.Random.bytes(16u64)?
+    let out = std.crypto.argon2id(std.bytes.of_str(password), salt.view_of(), 19456u32, 2u32, 1u32, 32u64)?
+    let salt_b64 = std.enc.base64_str(salt.view_of(), .StandardNoPad)
+    let hash_b64 = std.enc.base64_str(out.view_of(), .StandardNoPad)
+    "$$argon2id$$v=19$$m=19456,t=2,p=1$$${salt_b64}$$${hash_b64}"
+}
+
+pub fn verify_password(password: str, stored: str) -> bool {
+    if !std.text.starts_with(stored, "$$argon2id$$v=19$$") { return false }
+    let rest = stored[15..].clone()
+    let parts = std.text.split(rest, "$")
+    if parts.len() != 3u64 { return false }
+    let params = std.text.split(parts[0], ",")
+    if params.len() != 3u64 { return false }
+    let m = try {
+        std.num.parse_u32(std.text.split(params[0], "=")[1])?
+    } catch {
+        _ => return false
+    }
+    let t = try {
+        std.num.parse_u32(std.text.split(params[1], "=")[1])?
+    } catch {
+        _ => return false
+    }
+    let p = try {
+        std.num.parse_u32(std.text.split(params[2], "=")[1])?
+    } catch {
+        _ => return false
+    }
+    let salt = try {
+        std.enc.base64_decode_vec(std.bytes.of_str(parts[1]).view_of(), .StandardNoPad)?
+    } catch {
+        _ => return false
+    }
+    let want = try {
+        std.enc.base64_decode_vec(std.bytes.of_str(parts[2]).view_of(), .StandardNoPad)?
+    } catch {
+        _ => return false
+    }
+    let got = try {
+        std.crypto.argon2id(std.bytes.of_str(password), salt.view_of(), m, t, p, want.len())?
+    } catch {
+        _ => return false
+    }
+    std.crypto.ct_eq_fixed(got.view_of(), want.view_of())
+}
+
+pub fn make_claims(user_id: str, email: Option<str>, session_id: str, ttl_secs: i64, token_type: str) -> std.json.Value needs { std.sys.Clock } {
+    let now = now_secs()
+    let obj = std.json.object()
+    obj.push("sub", .Str { value: user_id.clone() })
+    if email is .Some(em) {
+        obj.push("email", .Str { value: em.clone() })
+    }
+    obj.push("role", .Str { value: "authenticated" })
+    obj.push("aud", .Str { value: "authenticated" })
+    obj.push("exp", std.json.Value.from_i64(now + ttl_secs))
+    obj.push("iat", std.json.Value.from_i64(now))
+    obj.push("session_id", .Str { value: session_id.clone() })
+    obj.push("token_type", .Str { value: token_type.clone() })
+    obj.finish()
+}
+
+pub fn user_json_from_row(row: std.json.Value) -> std.json.Value {
+    let obj = std.json.object()
+    let fields = ["id", "email", "email_confirmed_at", "confirmed_at", "last_sign_in_at", "created_at", "updated_at"]
+    for key in fields {
+        obj.push(key, obj_get(row, key))
+    }
+    let app_raw = obj_str(row, "app_metadata")
+    let user_raw = obj_str(row, "user_metadata")
+    let app_val = try {
+        std.json.Value.parse(app_raw)?
+    } catch {
+        _ => std.json.object().finish()
+    }
+    let user_val = try {
+        std.json.Value.parse(user_raw)?
+    } catch {
+        _ => std.json.object().finish()
+    }
+    obj.push("app_metadata", app_val)
+    obj.push("user_metadata", user_val)
+    obj.push("aud", .Str { value: "authenticated" })
+    obj.push("role", .Str { value: "authenticated" })
+    obj.push("phone", .Str { value: "" })
+    obj.push("identities", .List { items: std.buf.new<std.json.Value>() })
+    obj.push("is_anonymous", .Bool { value: false })
+    obj.finish()
+}
+
+pub fn fetch_user_json(mut db: bsqlite.Database, user_id: str) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Clock } fails { ApiError } {
+    let rows = try {
+        query_json(mut db, "SELECT id, email, email_confirmed_at, confirmed_at, last_sign_in_at, app_metadata, user_metadata, created_at, updated_at FROM users WHERE id = ?", [.Text(std.bytes.of_str(user_id))])?
+    } catch {
+        _ => fail ApiError.pgrst(500u16, "XX000", "Internal Server Error")
+    }
+    if rows is .List { items } {
+        if items.len() > 0u64 {
+            return user_json_from_row(items[0])
+        }
+    }
+    fail ApiError.auth(401u16, "user_not_found", "User not found")
+}

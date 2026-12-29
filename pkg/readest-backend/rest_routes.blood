@@ -1,0 +1,449 @@
+namespace readest_backend
+
+pub struct Prefs {
+    pub return_rep: bool = false
+    pub count_exact: bool = false
+    pub resolution: u8 = 0u8
+}
+
+pub fn parse_prefs(req: http.Request) -> Prefs {
+    let p = Prefs {}
+    let raw = req.header("prefer") ?? ""
+    for part in std.text.split(raw, ",") {
+        let v = std.text.trim(part)
+        if v == "return=representation" { p.return_rep = true }
+        else if v == "count=exact" || v == "count=planned" || v == "count=estimated" { p.count_exact = true }
+        else if v == "resolution=merge-duplicates" { p.resolution = 1u8 }
+        else if v == "resolution=ignore-duplicates" { p.resolution = 2u8 }
+    }
+    p
+}
+
+pub fn wants_object(req: http.Request) -> bool {
+    let accept = req.header("accept") ?? ""
+    accept.contains("application/vnd.pgrst.object+json")
+}
+
+pub fn pagination(req: http.Request, q: RestQuery) -> (Option<i64>, i64) {
+    let range = req.header("range") ?? ""
+    if range.len() > 0u64 {
+        let pair = try {
+            std.text.split_once(range, "-")?
+        } catch {
+            _ => return (q.limit, q.offset)
+        }
+        let f = try { std.num.parse_i64(std.text.trim(pair.before))? } catch { _ => return (q.limit, q.offset) }
+        let t = try { std.num.parse_i64(std.text.trim(pair.after))? } catch { _ => return (q.limit, q.offset) }
+        return (.Some(t - f + 1), f)
+    }
+    (q.limit, q.offset)
+}
+
+priv fn json_or_str(bytes: Vec<u8>) -> std.json.Value {
+    try {
+        std.json.Value.parse_bytes(bytes.view_of())?
+    } catch {
+        _ => .Str { value: std.bytes.to_str(bytes) ?? "" }
+    }
+}
+
+pub fn typed_rows_to_json(rs: bsqlite.RowSet, def: TableDef, cols: Vec<str>) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    for row in rs.rows {
+        let obj = std.json.object()
+        let i = 0u64
+        loop {
+            if i >= cols.len() || i >= row.vals.len() { break }
+            let ty = col_type(def, cols[i])
+            let raw = row.vals[i]
+            let val: std.json.Value = match ty {
+                .Some(.Json) => match raw {
+                    .Null => .Null,
+                    .Text(bytes) => json_or_str(bytes),
+                    .Int(n) => std.json.Value.from_i64(n),
+                    .Real(x) => std.json.Value.from_f64(x),
+                    .Blob(bytes) => .Str { value: std.bytes.to_str(bytes) ?? "" },
+                },
+                .Some(.Bool) => match raw {
+                    .Null => .Null,
+                    .Int(n) => .Bool { value: n != 0 },
+                    _ => val_to_json(raw),
+                },
+                _ => val_to_json(raw),
+            }
+            obj.push(cols[i].clone(), val)
+            i = i + 1u64
+        }
+        out.push(obj.finish())
+    }
+    .List { items: out }
+}
+
+pub fn count_rows(mut db: bsqlite.Database, def: TableDef, wb: WhereBuilder) -> i64
+    needs { std.sys.Fs, std.sys.Clock } fails { ApiError } {
+    let sql = "SELECT count(*) FROM ${def.name} WHERE ${wb.sql}"
+    let rs = try {
+        db.query_params(sql, wb.params.view_of())?
+    } catch {
+        _ => fail sql_internal()
+    }
+    if rs.rows.len() > 0u64 && rs.rows[0].vals.len() > 0u64 {
+        if rs.rows[0].vals[0] is .Int(n) { return n }
+    }
+    0
+}
+
+priv fn sql_internal() -> ApiError {
+    ApiError.pgrst(500u16, "XX000", "Internal Server Error")
+}
+
+pub fn single_error(len: u64) -> ApiError {
+    ApiError.pgrst(406u16, "PGRST116", "JSON object requested, multiple (or no) rows returned")
+}
+
+pub fn table_not_found(table: str) -> ApiError {
+    ApiError.pgrst(404u16, "PGRST205", "Could not find the table ${table} in the schema cache")
+}
+
+pub fn get_response(move values: std.json.Value, wants_obj: bool, status: u16, range: Option<str>) -> http.Response fails { ApiError } {
+    let body: std.json.Value = match values {
+        .List { items } => {
+            if wants_obj {
+                if items.len() != 1u64 { fail single_error(items.len()) }
+                items[0].clone()
+            } else {
+                .List { items }
+            }
+        },
+        other => other,
+    }
+    let res = http.Response.json(status, body)
+    if range is .Some(r) {
+        res.with_header("Content-Range", r)
+    } else {
+        res
+    }
+}
+
+pub fn write_response(move values: std.json.Value, wants_obj: bool, status: u16, return_rep: bool) -> http.Response {
+    if !return_rep { return http.Response.empty(if status == 201u16 { 201u16 } else { 204u16 }) }
+    let body: std.json.Value = match values {
+        .List { items } => {
+            if wants_obj {
+                if items.len() > 0u64 { items[0].clone() } else { .Null }
+            } else {
+                .List { items }
+            }
+        },
+        other => other,
+    }
+    http.Response.json(status, body)
+}
+
+pub fn handle_get(mut db: bsqlite.Database, cfg: Config, req: http.Request, table: str) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock } fails { ApiError } {
+    let def = match find_table(table) {
+        .Some(d) => d,
+        .None => fail table_not_found(table),
+    }
+    let raw = std.bytes.to_str(req.query()) ?? ""
+    let q = parse_query(raw)?
+    let ctx = auth_ctx(req, cfg)?
+    let prefs = parse_prefs(req)
+    let wb = render_filters(def.clone(), q, ctx)?
+    if q.select is .Count {
+        let total = count_rows(mut db, def.clone(), wb)?
+        let range: Option<str> = if prefs.count_exact { .Some("0-0/${total}") } else { .None }
+        let empty: std.json.Value = .List { items: std.buf.new<std.json.Value>() }
+        let res = http.Response.json(200u16, empty)
+        if range is .Some(r) {
+            return res.with_header("Content-Range", r)
+        }
+        return res
+    }
+    let cols = select_columns(def.clone(), q.select)?
+    let order = render_order(def.clone(), q.order)?
+    let (limit, offset) = pagination(req, q)
+    let params = wb.params.clone()
+    let limit_sql = if limit is .Some(l) {
+        params.push(.Int(l))
+        "?"
+    } else {
+        "-1"
+    }
+    params.push(.Int(offset))
+    let joined = std.text.join(cols, ", ")
+    let sql = "SELECT ${joined} FROM ${def.name} WHERE ${wb.sql}${order} LIMIT ${limit_sql} OFFSET ?"
+    let rs = try {
+        db.query_params(sql, params.view_of())?
+    } catch {
+        _ => fail sql_internal()
+    }
+    let values = typed_rows_to_json(rs, def.clone(), cols)
+    let len = match values { .List { items } => items.len(), _ => 0u64 }
+    let range: Option<str> = if prefs.count_exact {
+        let total = count_rows(mut db, def.clone(), wb)?
+        .Some("${offset}-${offset + (len.to_i64() - 1i64)}/${total}")
+    } else {
+        .None
+    }
+    get_response(values, wants_object(req), 200u16, range)?
+}
+
+pub fn handle_post(mut db: bsqlite.Database, cfg: Config, req: http.Request, table: str) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ApiError } {
+    let def = match find_table(table) {
+        .Some(d) => d,
+        .None => fail table_not_found(table),
+    }
+    let raw = std.bytes.to_str(req.query()) ?? ""
+    let q = parse_query(raw)?
+    let ctx = auth_ctx(req, cfg)?
+    let prefs = parse_prefs(req)
+    let body = parse_body(req)?
+    let rows: Vec<std.json.Value> = match body {
+        .List { items } => {
+            let out: Vec<std.json.Value> = []
+            for item in items.view_of() {
+                if !(item is .Object { .. }) {
+                    fail ApiError.pgrst(400u16, "PGRST102", "all rows must be objects")
+                }
+                out.push(item.clone())
+            }
+            out
+        },
+        .Object { .. } => [body],
+        _ => fail ApiError.pgrst(400u16, "PGRST102", "body must be an array of objects or a single object"),
+    }
+    if rows.len() == 0u64 {
+        return write_response(.List { items: std.buf.new<std.json.Value>() }, wants_object(req), 201u16, prefs.return_rep)
+    }
+    let uid: Option<str> = match ctx {
+        .User(u) => .Some(u),
+        .Admin => .None,
+        .Anon => fail ApiError.auth(401u16, "not_authenticated", "Not authenticated"),
+    }
+    let cols: Vec<str> = []
+    for row in rows {
+        if row is .Object { keys, .. } {
+            for key in keys.view_of() {
+                if col_type(def.clone(), key) is .None {
+                    fail ApiError.pgrst(400u16, "PGRST204", "unknown column in insert")
+                }
+                let found = false
+                for c in cols { if c == key { found = true } }
+                if !found { cols.push(key.clone()) }
+            }
+        }
+    }
+    if def.user_scoped && (uid is .Some) {
+        let found = false
+        for c in cols { if c == "user_id" { found = true } }
+        if !found { cols.push("user_id") }
+    }
+    for (dcol, _) in def.defaults {
+        let found = false
+        for c in cols { if c == dcol { found = true } }
+        if !found { cols.push(dcol.clone()) }
+    }
+    let params: Vec<bsqlite.OwnedVal> = []
+    let row_sql = "INSERT INTO ${table} (${std.text.join(cols, ", ")}) VALUES "
+    let first_row = true
+    for row in rows {
+        if !first_row { row_sql.push(", ") }
+        first_row = false
+        row_sql.push("(")
+        let first_col = true
+        for col in cols {
+            if !first_col { row_sql.push(", ") }
+            first_col = false
+            row_sql.push("?")
+            let ty = col_type(def.clone(), col) ?? .Text
+            if col == "user_id" && def.user_scoped && (uid is .Some(u)) {
+                params.push(.Text(std.bytes.of_str(u)))
+            } else {
+                let found: Option<std.json.Value> = try {
+                    .Some(row.get(col)?)
+                } catch {
+                    _ => .None
+                }
+                match found {
+                    .Some(v) => params.push(body_to_sql(v, ty)?),
+                    .None => {
+                        match default_kind(def.clone(), col) {
+                            .Some(.Uuid) => {
+                                let s = try { std.Uuid.v4()?.text() } catch { _ => fail sql_internal() }
+                                params.push(.Text(std.bytes.of_str(s)))
+                            },
+                            .Some(.Now) | .Some(.SyncedAt) => params.push(.Text(std.bytes.of_str(now_iso()))),
+                            .None => params.push(.Null),
+                        }
+                    },
+                }
+            }
+        }
+        row_sql.push(")")
+    }
+    if prefs.resolution != 0u8 {
+        if q.on_conflict.len() == 0u64 {
+            fail ApiError.pgrst(400u16, "PGRST000", "no unique or exclusion constraint matching the ON CONFLICT specification")
+        }
+        row_sql.push(" ON CONFLICT (${std.text.join(q.on_conflict, ", ")}) ")
+        if prefs.resolution == 2u8 {
+            row_sql.push("DO NOTHING")
+        } else {
+            let set_cols: Vec<str> = []
+            for col in cols {
+                let is_key = false
+                for k in q.on_conflict { if k == col { is_key = true } }
+                if !is_key { set_cols.push(col.clone()) }
+            }
+            if set_cols.len() == 0u64 {
+                row_sql.push("DO NOTHING")
+            } else {
+                row_sql.push("DO UPDATE SET ")
+                let first_set = true
+                for sc in set_cols {
+                    if !first_set { row_sql.push(", ") }
+                    first_set = false
+                    row_sql.push("${sc} = excluded.${sc}")
+                }
+            }
+        }
+    }
+    let chosen = select_columns(def.clone(), q.select)?
+    let return_cols = if chosen.len() > 0u64 { chosen } else { all_col_names(def.clone()) }
+    if prefs.return_rep {
+        row_sql.push(" RETURNING ${std.text.join(return_cols, ", ")}")
+        let rs = try {
+            db.returning_params(row_sql, params.view_of())?
+        } catch {
+            _ => fail sql_internal()
+        }
+        let values = typed_rows_to_json(rs, def, return_cols)
+        write_response(values, wants_object(req), 201u16, true)
+    } else {
+        let _ = try {
+            exec_sql(mut db, row_sql, params.view_of())?
+        } catch {
+            _ => fail sql_internal()
+        }
+        write_response(.List { items: std.buf.new<std.json.Value>() }, wants_object(req), 201u16, false)
+    }
+}
+
+pub fn all_col_names(def: TableDef) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in def.columns { out.push(c.name.clone()) }
+    out
+}
+
+pub fn handle_patch(mut db: bsqlite.Database, cfg: Config, req: http.Request, table: str) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock } fails { ApiError } {
+    let def = match find_table(table) {
+        .Some(d) => d,
+        .None => fail table_not_found(table),
+    }
+    let raw = std.bytes.to_str(req.query()) ?? ""
+    let q = parse_query(raw)?
+    let ctx = auth_ctx(req, cfg)?
+    let prefs = parse_prefs(req)
+    let body = parse_body(req)?
+    if !(body is .Object { .. }) {
+        fail ApiError.pgrst(400u16, "PGRST102", "update body must be an object")
+    }
+    let set_cols: Vec<str> = []
+    let set_vals: Vec<bsqlite.OwnedVal> = []
+    if body is .Object { keys, .. } {
+        for key in keys.view_of() {
+            let ty = match col_type(def.clone(), key) {
+                .Some(t) => t,
+                .None => fail ApiError.pgrst(400u16, "PGRST204", "unknown column in update"),
+            }
+            if key == "user_id" && def.user_scoped { continue }
+            let found = false
+            for c in set_cols { if c == key { found = true } }
+            if found { continue }
+            let v = try { body.get(key)? } catch { _ => .Null }
+            set_vals.push(body_to_sql(v, ty)?)
+            set_cols.push(key.clone())
+        }
+    }
+    for (dcol, dkind) in def.defaults {
+        if dkind is .SyncedAt {
+            let found = false
+            for c in set_cols { if c == dcol { found = true } }
+            if !found {
+                set_cols.push(dcol.clone())
+                set_vals.push(.Text(std.bytes.of_str(now_iso())))
+            }
+        }
+    }
+    let wb = render_filters(def.clone(), q, ctx)?
+    if set_cols.len() == 0u64 {
+        return http.Response.empty(204u16)
+    }
+    let chosen = select_columns(def.clone(), q.select)?
+    let return_cols = if chosen.len() > 0u64 { chosen } else { all_col_names(def.clone()) }
+    let sets: Vec<str> = []
+    let i = 0u64
+    loop {
+        if i >= set_cols.len() { break }
+        sets.push("${set_cols[i]} = ?")
+        i = i + 1u64
+    }
+    let sql = "UPDATE ${table} SET ${std.text.join(sets, ", ")} WHERE ${wb.sql}"
+    let params = set_vals.clone()
+    for p in wb.params { params.push(p.clone()) }
+    if prefs.return_rep {
+        sql.push(" RETURNING ${std.text.join(return_cols, ", ")}")
+        let rs = try {
+            db.returning_params(sql, params.view_of())?
+        } catch {
+            _ => fail sql_internal()
+        }
+        let values = typed_rows_to_json(rs, def, return_cols)
+        write_response(values, wants_object(req), 200u16, true)
+    } else {
+        let _ = try {
+            exec_sql(mut db, sql, params.view_of())?
+        } catch {
+            _ => fail sql_internal()
+        }
+        http.Response.empty(204u16)
+    }
+}
+
+pub fn handle_delete(mut db: bsqlite.Database, cfg: Config, req: http.Request, table: str) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock } fails { ApiError } {
+    let def = match find_table(table) {
+        .Some(d) => d,
+        .None => fail table_not_found(table),
+    }
+    let raw = std.bytes.to_str(req.query()) ?? ""
+    let q = parse_query(raw)?
+    let ctx = auth_ctx(req, cfg)?
+    let prefs = parse_prefs(req)
+    let wb = render_filters(def.clone(), q, ctx)?
+    let chosen = select_columns(def.clone(), q.select)?
+    let return_cols = if chosen.len() > 0u64 { chosen } else { all_col_names(def.clone()) }
+    let sql = "DELETE FROM ${table} WHERE ${wb.sql}"
+    let params = wb.params.clone()
+    if prefs.return_rep {
+        sql.push(" RETURNING ${std.text.join(return_cols, ", ")}")
+        let rs = try {
+            db.returning_params(sql, params.view_of())?
+        } catch {
+            _ => fail sql_internal()
+        }
+        let values = typed_rows_to_json(rs, def, return_cols)
+        write_response(values, wants_object(req), 200u16, true)
+    } else {
+        let _ = try {
+            exec_sql(mut db, sql, params.view_of())?
+        } catch {
+            _ => fail sql_internal()
+        }
+        http.Response.empty(204u16)
+    }
+}
