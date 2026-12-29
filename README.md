@@ -30,7 +30,7 @@ blood test pkg/readest-backend/
 cd pkg/readest-backend && blood build --release
 ```
 
-当前测试：32/32 通过（含本地 WebSocket mock 合成全流程测试）。
+当前测试：33/33 通过（含本地 WebSocket mock 合成全流程测试）。
 
 ## 运行
 

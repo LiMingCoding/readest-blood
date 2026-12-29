@@ -109,6 +109,16 @@ test "sec ms gec has expected shape" {
     assert token == generate_sec_ms_gec(1_700_000_000i64)
 }
 
+test "tts timestamp matches edge format" {
+    provide { std.sys.Clock.Live } {
+        let ts = tts_timestamp()
+        assert ts.len() == 62u64
+        assert ts.ends_with("GMT+0000 (Coordinated Universal Time)")
+        assert ts[3u64..4u64] == " "
+        assert ts[7u64..8u64] == " "
+    }
+}
+
 test "voice name derivation matches rust" {
     assert voice_name("en-US", "en-US-AvaNeural") == "Ava"
     assert voice_name("en-US", "en-US-BrianMultilingualNeural") == "Brian"
